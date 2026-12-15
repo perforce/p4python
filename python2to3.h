@@ -25,7 +25,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  * 
- * $Id: //depot/main/p4-python/python2to3.h#6 $
+ * $Id: //depot/main/p4-python/python2to3.h#7 $
  *
  * Build instructions:
  *  Use Distutils - see accompanying setup.py
@@ -36,7 +36,11 @@
  
 #ifndef PYTHON2TO3_H
 #define PYTHON2TO3_H
- 
+
+#if defined( P4APIVER_ID ) && P4APIVER_ID >= ( 2026 << 8 | 2 )
+#define HAVE_P4API_2026_2
+#endif
+
 #if PY_MAJOR_VERSION >= 3
 #define PyInt_Check PyLong_Check
 #define PyInt_AS_LONG PyLong_AS_LONG

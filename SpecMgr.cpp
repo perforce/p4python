@@ -23,7 +23,7 @@
  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
- $Id: //depot/main/p4-python/SpecMgr.cpp#60 $
+ $Id: //depot/main/p4-python/SpecMgr.cpp#63 $
  *******************************************************************************/
 
 /*******************************************************************************
@@ -140,6 +140,9 @@ struct specdata {
 	"MaxLockTime;code:407;type:word;len:12;;"
 	"MaxOpenFiles;code:413;type:word;len:12;;"
 	"MaxMemory;code:NNN;type:word;len:12;;"
+	"MaxCost;code:NNN;type:word;len:12;;"
+	"CostThreshold;code:NNN;type:word;len:12;;"
+	"MaxCommands;code:NNN;type:word;len:12;;"
 	"Timeout;code:406;type:word;len:12;;"
 	"IdleTimeout;code:NNN;type:word;len:12;;"
 	"PasswordTimeout;code:409;type:word;len:12;;"
@@ -335,7 +338,7 @@ struct specdata {
 	"JobView;code:656;type:line;len:64;;"
 	"Password;code:657;len:32;;"
 	"AuthMethod;code:662;fmt:L;len:10;val:"
-	"perforce/perforce+2fa/ldap/ldap+2fa;;"
+	"perforce/perforce+2fa/ldap/ldap+2fa/idp;;"
 	"Reviews;code:658;type:wlist;len:64;;"
     },
     { 0, 0}
@@ -501,6 +504,9 @@ void SpecMgr::SpecToString( const char *type, PyObject * pydict, StrBuf &b, Erro
 	return;
 
     s.Format(&specData, &b);
+
+    if( specData.ConversionFailed() )
+	e->Set(E_FAILED, "Cannot convert spec field value to a string");
 }
 
 //
@@ -768,8 +774,11 @@ const char * GetPythonString(PyObject *obj) {
     if( PyUnicode_Check(obj) ) {
 	return PyUnicode_AsUTF8(obj);
     }
-    else
+    else if( PyBytes_Check(obj) )
 	return PyBytes_AS_STRING(obj);
+
+    PyErr_Format( PyExc_TypeError, "expected str or bytes, not %.200s", Py_TYPE(obj)->tp_name );
+    return NULL;
 }
 
 #endif

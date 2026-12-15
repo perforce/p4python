@@ -26,7 +26,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  * 
- * $Id: //depot/main/p4-python/PythonClientUser.h#21 $
+ * $Id: //depot/main/p4-python/PythonClientUser.h#24 $
  *
  * Build instructions:
  *  Use Distutils - see accompanying setup.py
@@ -38,7 +38,10 @@
 #ifndef PYTHON_CLIENT_USER_H
 #define PYTHON_CLIENT_USER_H
 
+#include <vector>
+
 class ClientProgress;
+class PythonKeepAlive;
 
 class PythonClientUser: public ClientUser, public KeepAlive
 {
@@ -118,18 +121,29 @@ public:
     void SetPendingException(PyObject *type, PyObject *value, PyObject *tb);
     bool GetPendingException(PyObject **type, PyObject **value, PyObject **tb);
     void ClearPendingException();
+    bool HasPendingException() { return pendingExcType != NULL; }
+
+    void SetKeepAlive( PyObject * callable );
+    bool HasKeepAlive();
+    void TakeKeepAliveException();
+    bool IsCancelled() { return ! alive; }
+    bool IsBreakCancelled() { return breakCancelled; }
+    void Cancel( bool report ) { alive = 0; breakCancelled = breakCancelled || report; }
+
+    void SetClientApi( ClientApi * c ) { clientApi = c; }
+    void StartRun( bool retries );
+    void EndRun();
 
     // override from KeepAlive
-    virtual int IsAlive()
-    {
-        return alive;
-    }
+    virtual int IsAlive();
 
 private:
     PyObject * MkMergeInfo(ClientMerge *m, StrPtr &hint);
     PyObject * MkActionMergeInfo(ClientResolveA *m, StrPtr &hint);
     void ProcessOutput(const char * method, PyObject * data);
     void ProcessMessage(Error * e);
+    void ReportMessage(Error * e);
+    void ClearHeldErrors(std::vector<Error *> & held);
     bool CallOutputMethod(const char * method, PyObject * data);
 
 private:
@@ -143,10 +157,18 @@ private:
     PyObject *          progress;
     int                 apiLevel;
     int                 alive;
+    PythonKeepAlive *   keepAlive;
+    bool                breakCancelled;
     bool                track;
     PyObject *          pendingExcType;
     PyObject *          pendingExcValue;
     PyObject *          pendingExcTb;
+    ClientApi *         clientApi;
+    bool                retryRun;
+    bool                attemptRefused;
+    PyObject *          runInput;
+    std::vector<Error *> attemptErrors;
+    std::vector<Error *> finishedAttemptErrors;
 };
 
 #endif

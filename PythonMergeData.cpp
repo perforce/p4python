@@ -23,7 +23,7 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-$Id: //depot/main/p4-python/PythonMergeData.cpp#7 $
+$Id: //depot/main/p4-python/PythonMergeData.cpp#8 $
 
 *******************************************************************************/
 
@@ -40,6 +40,7 @@ $Id: //depot/main/p4-python/PythonMergeData.cpp#7 $
 #include <debug.h>
 
 #include "PythonMergeData.h"
+#include "PythonTypes.h"
 
 #include <iostream>
 
@@ -60,6 +61,12 @@ PythonMergeData::PythonMergeData( ClientUser *ui, ClientMerge *m, StrPtr &hint )
 
 }
 
+static PyObject * ResolveFinished()
+{
+    PyErr_SetString( P4Error, "P4MergeData is only valid during its resolve" );
+    return NULL;
+}
+
 PyObject * PythonMergeData::GetYourName() const
 {
     return CreatePythonString( yours.Text() );
@@ -77,11 +84,13 @@ PyObject * PythonMergeData::GetBaseName() const
 
 PyObject * PythonMergeData::GetYourPath() const
 {
+    if( ! merger ) return ResolveFinished();
     return CreatePythonString( merger->GetYourFile()->Name() );
 }
 
 PyObject * PythonMergeData::GetTheirPath() const
 {
+    if( ! merger ) return ResolveFinished();
     if( merger->GetTheirFile() )
 	return CreatePythonString( merger->GetTheirFile()->Name() );
     else
@@ -90,6 +99,7 @@ PyObject * PythonMergeData::GetTheirPath() const
 
 PyObject * PythonMergeData::GetBasePath() const
 {
+    if( ! merger ) return ResolveFinished();
     if( merger->GetBaseFile() )
 	return CreatePythonString( merger->GetBaseFile()->Name() );
     else
@@ -98,6 +108,7 @@ PyObject * PythonMergeData::GetBasePath() const
 
 PyObject * PythonMergeData::GetResultPath() const
 {
+    if( ! merger ) return ResolveFinished();
     if( merger->GetResultFile() )
 	return CreatePythonString( merger->GetResultFile()->Name() );
     else
@@ -111,6 +122,7 @@ PyObject * PythonMergeData::GetMergeHint() const
 
 PyObject * PythonMergeData::RunMergeTool()
 {
+    if( ! merger ) return ResolveFinished();
     Error e;
     ui->Merge( merger->GetBaseFile(), merger->GetTheirFile(),
                merger->GetYourFile(), merger->GetResultFile(), &e );
@@ -128,6 +140,8 @@ StrBuf PythonMergeData::GetString() const
     if( yours.Length() )  result << "\tyourName: " << yours << "\n";
     if( theirs.Length() ) result << "\ttheirName: " << theirs << "\n";
     if( base.Length() )   result << "\tbaseName: " << base << "\n";
+
+    if( ! merger ) return result;
 
     // be defensive, only add the additional information if it exists
     if( merger->GetYourFile() )

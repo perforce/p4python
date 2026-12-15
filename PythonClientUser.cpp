@@ -25,7 +25,7 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-$Id: //depot/main/p4-python/PythonClientUser.cpp#38 $
+$Id: //depot/main/p4-python/PythonClientUser.cpp#43 $
 
 *******************************************************************************/
  
@@ -34,6 +34,7 @@ $Id: //depot/main/p4-python/PythonClientUser.cpp#38 $
 #include "undefdups.h"
 #include "python2to3.h"
 #include <clientapi.h>
+#include <msgrpc.h>
 #include <i18napi.h>
 #include <clientprog.h>
 #include <strtable.h>
@@ -60,6 +61,7 @@ $Id: //depot/main/p4-python/PythonClientUser.cpp#38 $
 #include "PythonMessage.h"
 #include "PythonTypes.h"
 #include "PythonClientProgress.h"
+#include "PythonKeepAlive.h"
 
 using namespace std;
 
@@ -70,6 +72,8 @@ PythonClientUser::PythonClientUser( PythonDebug * dbg, p4py::SpecMgr *s )
 {
     track = false;
     alive = 1;
+    keepAlive = new PythonKeepAlive();
+    breakCancelled = false;
     apiLevel = atoi( P4Tag::l_client );
 
     Py_INCREF(Py_None);
@@ -87,6 +91,11 @@ PythonClientUser::PythonClientUser( PythonDebug * dbg, p4py::SpecMgr *s )
     pendingExcType = NULL;
     pendingExcValue = NULL;
     pendingExcTb = NULL;
+
+    clientApi = NULL;
+    retryRun = false;
+    attemptRefused = false;
+    runInput = NULL;
 }
 
 PythonClientUser::~PythonClientUser()
@@ -95,9 +104,56 @@ PythonClientUser::~PythonClientUser()
     Py_DECREF(resolver);
     Py_DECREF(handler);
     Py_DECREF(progress);
+    delete keepAlive;
     Py_XDECREF(pendingExcType);
     Py_XDECREF(pendingExcValue);
     Py_XDECREF(pendingExcTb);
+    Py_XDECREF(runInput);
+    ClearHeldErrors( attemptErrors );
+    ClearHeldErrors( finishedAttemptErrors );
+}
+
+void PythonClientUser::StartRun( bool retries )
+{
+    ClearHeldErrors( attemptErrors );
+    ClearHeldErrors( finishedAttemptErrors );
+    Py_CLEAR( runInput );
+    attemptRefused = false;
+    retryRun = retries;
+
+    if( retryRun ) {
+	Py_INCREF( input );
+	runInput = input;
+    }
+}
+
+void PythonClientUser::EndRun()
+{
+    if( ! retryRun )
+	return;
+
+    retryRun = false;
+
+    for( size_t i = 0; i < finishedAttemptErrors.size(); i++ )
+	ReportMessage( finishedAttemptErrors[ i ] );
+    for( size_t i = 0; i < attemptErrors.size(); i++ )
+	ReportMessage( attemptErrors[ i ] );
+
+    ClearHeldErrors( finishedAttemptErrors );
+    ClearHeldErrors( attemptErrors );
+
+    PyObject * tmp = input;
+    Py_INCREF( Py_None );
+    input = Py_None;
+    Py_DECREF( tmp );
+    Py_CLEAR( runInput );
+}
+
+void PythonClientUser::ClearHeldErrors( std::vector<Error *> & held )
+{
+    for( size_t i = 0; i < held.size(); i++ )
+	delete held[ i ];
+    held.clear();
 }
 
 void PythonClientUser::Reset()
@@ -106,17 +162,61 @@ void PythonClientUser::Reset()
     // input data is untouched
 
     alive = 1; // yes, we want data from the server
+    breakCancelled = false;
     ClearPendingException();
+    keepAlive->ClearException();
+}
+
+void PythonClientUser::SetKeepAlive( PyObject * callable )
+{
+    keepAlive->SetCallable( callable );
+}
+
+bool PythonClientUser::HasKeepAlive()
+{
+    return keepAlive->IsSet();
+}
+
+void PythonClientUser::TakeKeepAliveException()
+{
+    PyObject *excType, *excValue, *excTb;
+    if( ! keepAlive->TakeException( &excType, &excValue, &excTb ) )
+	return;
+
+    if( pendingExcType ) {
+	Py_XDECREF( excType );
+	Py_XDECREF( excValue );
+	Py_XDECREF( excTb );
+    }
+    else
+	SetPendingException( excType, excValue, excTb );
+}
+
+int PythonClientUser::IsAlive()
+{
+    if( alive && ! keepAlive->IsAlive() ) {
+	alive = 0;
+	breakCancelled = true;
+    }
+    return alive;
 }
 
 void PythonClientUser::SetPendingException(PyObject *type, PyObject *value, PyObject *tb)
 {
-    // Clear any existing pending exception first
+    if( pendingExcType != NULL && type != NULL ) {
+	PyErr_NormalizeException( &type, &value, &tb );
+	PyErr_NormalizeException( &pendingExcType, &pendingExcValue, &pendingExcTb );
+
+	if( value != NULL && pendingExcValue != NULL && value != pendingExcValue ) {
+	    PyException_SetContext( value, pendingExcValue );
+	    pendingExcValue = NULL;
+	}
+    }
+
     Py_XDECREF(pendingExcType);
     Py_XDECREF(pendingExcValue);
     Py_XDECREF(pendingExcTb);
 
-    // Store new exception (PyErr_Fetch already gave us owned references)
     pendingExcType = type;
     pendingExcValue = value;
     pendingExcTb = tb;
@@ -125,6 +225,9 @@ void PythonClientUser::SetPendingException(PyObject *type, PyObject *value, PyOb
 bool PythonClientUser::GetPendingException(PyObject **type, PyObject **value, PyObject **tb)
 {
     if (pendingExcType == NULL) {
+        *type = NULL;
+        *value = NULL;
+        *tb = NULL;
         return false;
     }
 
@@ -155,6 +258,25 @@ void PythonClientUser::Finished()
 {
     EnsurePythonLock guard;
     
+    if( retryRun ) {
+	ClearHeldErrors( finishedAttemptErrors );
+	finishedAttemptErrors.swap( attemptErrors );
+
+#ifdef HAVE_P4API_2026_2
+	if( clientApi && ( ! alive || ( ! attemptRefused && clientApi->Dropped() ) ) )
+	    clientApi->SetRPCRetries( 0 );
+#endif
+
+	if( attemptRefused ) {
+	    attemptRefused = false;
+	    PyObject * tmp = input;
+	    Py_INCREF( runInput );
+	    input = runInput;
+	    Py_DECREF( tmp );
+	    return;
+	}
+    }
+
     if ( input != Py_None )
 	debug->debug( P4PYDBG_CALLS, "[P4] Cleaning up saved input" );
 
@@ -185,8 +307,14 @@ bool PythonClientUser::CallOutputMethod( const char * method, PyObject * data)
     else {
 	long a = PyInt_AsLong( result );
 	Py_DECREF( result );
-	if( a == -1 ) {
-	    alive = 0; // exception thrown or silly return value
+	if( a == -1 && PyErr_Occurred() ) {
+	    PyObject *excType, *excValue, *excTb;
+	    PyErr_Fetch(&excType, &excValue, &excTb);
+	    SetPendingException(excType, excValue, excTb);
+	    alive = 0;
+	}
+	else if( a == -1 ) {
+	    alive = 0;
 	}
 	else
 	{
@@ -216,6 +344,21 @@ void PythonClientUser::ProcessOutput( const char * method, PyObject * data )
 
 void PythonClientUser::ProcessMessage( Error *e )
 {
+#ifdef HAVE_P4API_2026_2
+    if( retryRun && ( attemptRefused || e->CheckIds( MsgRpc::RateLimit ) ) ) {
+	Error * held = new Error;
+	*held = *e;
+	attemptErrors.push_back( held );
+	attemptRefused = true;
+	return;
+    }
+#endif
+
+    ReportMessage( e );
+}
+
+void PythonClientUser::ReportMessage( Error *e )
+{
     if( this->handler != Py_None )
     {
 	int s = e->GetSeverity();
@@ -232,6 +375,8 @@ void PythonClientUser::ProcessMessage( Error *e )
 
 	    if( s && CallOutputMethod( "outputInfo", s) )
 		results.AddOutput( s );
+	    else
+		Py_XDECREF( s );
 	}
 	else
 	{
@@ -240,6 +385,7 @@ void PythonClientUser::ProcessMessage( Error *e )
 
 	    if( CallOutputMethod( "outputMessage", (PyObject *) msg ) )
 		results.AddError( e );
+	    Py_DECREF( msg );
 	}
     }
     else
@@ -545,23 +691,30 @@ void PythonClientUser::InputData( StrBuf *strbuf, Error *e )
     debug->debug ( P4PYDBG_CALLS, "[P4] InputData(). Using supplied input" );
 
     PyObject * inval = input;
+    struct Consumed { PyObject * o; ~Consumed() { Py_XDECREF( o ); } } consumed = { NULL };
 
     if( PyTuple_Check(input) )
     {
-	inval = PyTuple_GetItem(input, 0);
+	consumed.o = input;
+	inval = PyTuple_Size(input) ? PyTuple_GetItem(input, 0) : NULL;
 	input = PyTuple_GetSlice(input, 1, PyTuple_Size(input));
     }
     else if ( PyList_Check(input) )
     {
-    	inval = PyList_GetItem(input, 0);
+	consumed.o = input;
+    	inval = PyList_Size(input) ? PyList_GetItem(input, 0) : NULL;
 	input = PyList_GetSlice(input, 1, PyList_Size(input));
     }
     
     if( inval == Py_None || inval == NULL )
     {
-	PyErr_WarnEx( PyExc_UserWarning, 
+	if( PyErr_WarnEx( PyExc_UserWarning, 
 		"[P4] Expected user input, found none. "
-		"Missing call to P4.input ?", 1 );
+		"Missing call to P4.input ?", 1 ) < 0 ) {
+	    PyObject *excType, *excValue, *excTb;
+	    PyErr_Fetch(&excType, &excValue, &excTb);
+	    SetPendingException(excType, excValue, excTb);
+	}
 	return;
     }
 
@@ -569,15 +722,42 @@ void PythonClientUser::InputData( StrBuf *strbuf, Error *e )
     {
 	StrPtr * specDef = varList->GetVar( "specdef" );
 
-	specMgr->AddSpecDef( cmd.Text(), specDef->Text() );
+	if( specDef )
+	    specMgr->AddSpecDef( cmd.Text(), specDef->Text() );
 	specMgr->SpecToString( cmd.Text(), inval, *strbuf, e );
+	if( e->Test() ) {
+	    strbuf->Clear();
+	    if( PyErr_Occurred() ) {
+		PyObject *excType, *excValue, *excTb;
+		PyErr_Fetch(&excType, &excValue, &excTb);
+		SetPendingException(excType, excValue, excTb);
+	    }
+	}
 	return;
     }
     
     // Convert whatever's left into a string
     PyObject * str = PyObject_Str(inval);
-    strbuf->Set( GetPythonString(str) );
-    Py_XDECREF(str);
+    if( str == NULL ) {
+	PyObject *excType, *excValue, *excTb;
+	PyErr_Fetch(&excType, &excValue, &excTb);
+	SetPendingException(excType, excValue, excTb);
+	e->Set( E_FAILED, "Cannot convert input to a string" );
+	return;
+    }
+
+    const char * text = GetPythonString(str);
+    if( text == NULL ) {
+	PyObject *excType, *excValue, *excTb;
+	PyErr_Fetch(&excType, &excValue, &excTb);
+	SetPendingException(excType, excValue, excTb);
+	e->Set( E_FAILED, "Cannot convert input to a string" );
+	Py_DECREF(str);
+	return;
+    }
+
+    strbuf->Set( text );
+    Py_DECREF(str);
 }
 
 /*
@@ -640,6 +820,7 @@ int PythonClientUser::Resolve( ClientMerge *m, Error *e )
     PyObject * mergeData = MkMergeInfo( m, t );
 
     PyObject * result = PyObject_CallMethod( this->resolver , (char*)"resolve", (char*)"(O)", mergeData );
+    ((P4MergeData *) mergeData)->mergeData->Invalidate();
     if( result == NULL ) { // exception thrown, bug out of here
 	PyObject *excType, *excValue, *excTb;
 	PyErr_Fetch(&excType, &excValue, &excTb);
@@ -649,7 +830,17 @@ int PythonClientUser::Resolve( ClientMerge *m, Error *e )
     }
 
     if (IsString(result)) {
-        StrBuf reply = GetPythonString( result );
+        const char * replyText = GetPythonString( result );
+        if( replyText == NULL ) {
+            PyObject *excType, *excValue, *excTb;
+            PyErr_Fetch(&excType, &excValue, &excTb);
+            SetPendingException(excType, excValue, excTb);
+            Py_DECREF( result );
+            Py_DECREF(mergeData);
+            return CMS_QUIT;
+        }
+
+        StrBuf reply = replyText;
         Py_DECREF( result );
         Py_DECREF(mergeData);
 
@@ -723,6 +914,7 @@ int PythonClientUser::Resolve( ClientResolveA *m, int preview, Error *e )
     PyObject * mergeData = MkActionMergeInfo( m, t );
 
     PyObject * result = PyObject_CallMethod( this->resolver , (char*)"actionResolve", (char*)"(O)", mergeData );
+    ((P4ActionMergeData *) mergeData)->mergeData->Invalidate();
     if( result == NULL ) { // exception thrown, bug out of here
 	PyObject *excType, *excValue, *excTb;
 	PyErr_Fetch(&excType, &excValue, &excTb);
@@ -731,7 +923,28 @@ int PythonClientUser::Resolve( ClientResolveA *m, int preview, Error *e )
 	return CMS_QUIT;
     }
 
-    StrBuf reply = GetPythonString( result );
+    if( !IsString(result) && !PyBytes_Check(result) ) {
+	Py_DECREF( result );
+	Py_DECREF(mergeData);
+	if( PyErr_WarnEx( PyExc_UserWarning, "[P4::Resolve] Illegal response : Expected String", 1) < 0 ) {
+	    PyObject *excType, *excValue, *excTb;
+	    PyErr_Fetch(&excType, &excValue, &excTb);
+	    SetPendingException(excType, excValue, excTb);
+	}
+	return CMS_QUIT;
+    }
+
+    const char * replyText = GetPythonString( result );
+    if( replyText == NULL ) {
+	PyObject *excType, *excValue, *excTb;
+	PyErr_Fetch(&excType, &excValue, &excTb);
+	SetPendingException(excType, excValue, excTb);
+	Py_DECREF( result );
+	Py_DECREF(mergeData);
+	return CMS_QUIT;
+    }
+
+    StrBuf reply = replyText;
     Py_DECREF( result );
     Py_DECREF(mergeData);
 
@@ -868,7 +1081,7 @@ PyObject * PythonClientUser::MkActionMergeInfo( ClientResolveA *m, StrPtr &hint 
     // retrieve the last entry in the result array
     PyObject * output = results.GetOutputInternal();
     Py_ssize_t len = PyList_Size(output);
-    PyObject * info = PyList_GetItem(output, len - 1);
+    PyObject * info = len > 0 ? PyList_GetItem(output, len - 1) : Py_None;
 
     P4ActionMergeData *mergeObj = PyObject_New(P4ActionMergeData, &P4ActionMergeDataType);
     if (mergeObj != NULL) {

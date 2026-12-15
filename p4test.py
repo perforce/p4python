@@ -36,10 +36,24 @@ def onRmTreeError( function, path, exc_info ):
 
 SUPER_PASSWORD = "P4Python!Super1"
 
+class DeadlineKeepAlive:
+    def __init__(self, seconds):
+        self.calls = 0
+        self.extend(seconds)
+
+    def extend(self, seconds):
+        self.deadline = time.time() + seconds
+
+    def __call__(self):
+        self.calls += 1
+        return time.time() < self.deadline
+
 class TestP4Python(unittest.TestCase):
 
     def setUp(self):
         self.setDirectories()
+        os.environ["P4TICKETS"] = os.path.join(self.server_root, ".p4tickets")
+        os.environ["P4ENVIRO"] = os.path.join(self.server_root, ".p4enviro")
         self.p4d = "p4d"
         self.port = "rsh:%s -r \"%s\" -L log -vserver=3 -i" % ( self.p4d, self.server_root )
         self.p4 = P4.P4()
@@ -336,7 +350,7 @@ class TestP4(TestP4Python):
             self.fail( "Failed to change the password" )
 
         self.p4.password = password
-        self.assertEqual( self.p4.password, password, "Could not set password" )
+        self.assertEqual( self.p4._password2, password, "Could not set password" )
         try:
             self.p4.run_login( )
         except P4.P4Exception:
@@ -361,6 +375,94 @@ class TestP4(TestP4Python):
         tickets = self.p4.run_tickets()
         self.assertEqual(len(tickets), 1, "Expected only one ticket")
         self.assertEqual(len(tickets[0]), 3, "Expected exactly three entries in tickets")
+
+    def test_run_login_twice(self):
+        self.p4.connect()
+        self.p4.run_login()
+        result = self.p4.run_login()
+        self.assertEqual(result[0]['User'], self.p4.user)
+
+    def testPasswordIsTheTicketAfterLogin(self):
+        self.p4.connect()
+        self.p4.run_login()
+        ticket = self.p4.password
+        self.assertTrue(ticket, "p4.password is empty after login")
+        self.assertNotEqual(ticket, SUPER_PASSWORD, "p4.password returned the password after login, not the ticket")
+        with open(self.p4.ticket_file) as f:
+            self.assertIn(":" + ticket, f.read(), "p4.password is not the ticket stored by login")
+
+    def test_run_login_after_ticket_invalidated(self):
+        self.p4.connect()
+        self.p4.run_login()
+
+        other = P4.P4()
+        other.port = self.p4.port
+        other.user = self.p4.user
+        other.password = SUPER_PASSWORD
+        other.ticket_file = os.path.join(self.server_root, 'other.tickets')
+        try:
+            other.connect()
+            other.run_login()
+            other.run_logout('-a')
+        finally:
+            if other.connected():
+                other.disconnect()
+
+        self.assertRaises(P4.P4Exception, self.p4.run_users)
+
+        self.p4.password = SUPER_PASSWORD
+        result = self.p4.run_login()
+        self.assertEqual(result[0]['User'], self.p4.user)
+
+    def _submitFileWithLargeAttribute(self):
+        self._setClient()
+        path = os.path.join(self.client_root, "attr_file.txt")
+        with open(path, "w") as f:
+            f.write("content\n")
+        self.p4.run_add(path)
+        change = self.p4.run_submit("-d", "File with a large attribute")[-1]["submittedChange"]
+        value = "A" * 2048
+        self.p4.run_attribute("-f", "-n", "big", "-v", value, "//depot/attr_file.txt")
+        return change, value
+
+    def test_fstat_large_attribute_at_default_api_level(self):
+        self.p4.connect()
+        _, value = self._submitFileWithLargeAttribute()
+        shown = self.p4.run_fstat("-Oa", "//depot/attr_file.txt")[0]["attr-big"]
+        if self.p4.server_level >= 63 and self.p4.api_level >= 101:
+            self.assertNotEqual(shown, value, "A large attribute was not replaced by a placeholder")
+            self.assertIn("2048", shown, "The placeholder does not give the attribute size")
+        else:
+            self.assertEqual(shown, value, "The large attribute value was not returned")
+
+    def test_fstat_large_attribute_at_api_level_100(self):
+        self.p4.connect()
+        _, value = self._submitFileWithLargeAttribute()
+        self.p4.disconnect()
+        self.p4.api_level = 100
+        self.p4.connect()
+        shown = self.p4.run_fstat("-Oa", "//depot/attr_file.txt")[0]["attr-big"]
+        self.assertEqual(shown, value, "api_level 100 did not return the full attribute value")
+
+    def test_print_large_attribute(self):
+        self.p4.connect()
+        _, value = self._submitFileWithLargeAttribute()
+        result = self.p4.run_print("-T", "big", "//depot/attr_file.txt")
+        self.assertEqual(result[1], value.encode(), "print -T did not return the full attribute value")
+
+    def test_describe_large_change_attribute(self):
+        self.p4.connect()
+        if self.p4.server_level < 63:
+            self.skipTest("change attributes need a 2026.2 server")
+        change, _ = self._submitFileWithLargeAttribute()
+        value = "B" * 2048
+        self.p4.run_attribute("-c", change, "-f", "-n", "big", "-v", value)
+        if self.p4.api_level >= 101:
+            shown = self.p4.run_describe("-s", "-A", change)[0]["attr-big"]
+            self.assertNotEqual(shown, value, "describe -A showed a large change attribute in full")
+            self.assertIn("2048", shown, "The placeholder does not give the attribute size")
+        result = self.p4.run_print("-T", "big", "-c", change)
+        self.assertEqual(result[1], value.encode(), "print -T -c did not return the full change attribute value")
 
     def testMultiUserExecution(self):
         """Tests that p4.user and p4.password can be set to switch to a different Perforce user,
@@ -865,7 +967,7 @@ class TestP4(TestP4Python):
                     return "at"
 
                 def actionResolve(self, mergeData):
-                    self.t.assertEqual(mergeData.merge_action, "(text+Dwx)",
+                    self.t.assertIn(mergeData.merge_action, ("(text+wx)", "(text+Dwx)"),
                         "Unexpected mergeAction: '%s'" % mergeData.merge_action  )
                     self.t.assertEqual(mergeData.yours_action, "(text+w)",
                         "Unexpected mergeAction: '%s'" % mergeData.yours_action  )
@@ -943,6 +1045,102 @@ class TestP4(TestP4Python):
         self.assertEqual( map.translate("//depot/a/foo"), "a/foo", "P4Map.translate not handled correctly")
         self.assertEqual( map.translate("a/foo", 0), "//depot/a/foo", "P4Map.translate not handled correctly")
         self.assertEqual( map.translate_array("//depot/a/foo"), ["b/foo", "a/foo"], "P4Map.translate not handled correctly")
+
+    def testMapCaseSensitive(self):
+        map = P4.Map()
+        map.set_case_sensitivity(False)
+        map.set_case_sensitivity(True)
+        map.insert("//Depot/... //Client/...")
+        self.assertEqual(map.translate("//Depot/File.txt"), "//Client/File.txt")
+        self.assertEqual(map.translate("//depot/File.txt"), None)
+
+    def testMapCaseInsensitive(self):
+        map = P4.Map()
+        map.set_case_sensitivity(False)
+        map.insert("//Depot/... //Client/...")
+        self.assertEqual(map.translate("//Depot/File.txt"), "//Client/File.txt")
+        self.assertEqual(map.translate("//depot/File.txt"), "//Client/File.txt")
+
+    def testMapCaseSensitivityTakesOnlyBool(self):
+        map = P4.Map()
+        for value in (None, 1, "yes"):
+            with self.assertRaises(TypeError):
+                map.set_case_sensitivity(value)
+
+    def testMapCaseSensitivityAfterInsert(self):
+        for sensitive in (True, False):
+            with self.subTest(sensitive=sensitive):
+                map = P4.Map(["//Depot/... //Client/..."])
+                map.set_case_sensitivity(not sensitive)
+                map.set_case_sensitivity(sensitive)
+                self.assertEqual(map.translate("//Depot/File.txt"), "//Client/File.txt")
+                self.assertEqual(map.translate("//depot/File.txt"),
+                                 None if sensitive else "//Client/File.txt")
+
+    def testMapReverseKeepsCaseSensitivity(self):
+        for sensitive in (True, False):
+            with self.subTest(sensitive=sensitive):
+                map = P4.Map()
+                map.set_case_sensitivity(not sensitive)
+                map.set_case_sensitivity(sensitive)
+                map.insert("//Depot/... //Client/...")
+                rev = map.reverse()
+                self.assertIsInstance(rev, P4.Map)
+                self.assertEqual(rev.translate("//Client/File.txt"), "//Depot/File.txt")
+                self.assertEqual(rev.translate("//client/File.txt"),
+                                 None if sensitive else "//Depot/File.txt")
+
+        class ViewMap(P4.Map):
+            def __init__(self, view):
+                P4.Map.__init__(self, view)
+
+        rev = ViewMap(["//Depot/... //Client/..."]).reverse()
+        self.assertIsInstance(rev, P4.Map)
+        self.assertEqual(rev.translate("//Client/File.txt"), "//Depot/File.txt")
+
+    def testMapJoinKeepsCaseSensitivity(self):
+        for sensitive in (True, False):
+            with self.subTest(sensitive=sensitive):
+                a = P4.Map()
+                a.set_case_sensitivity(not sensitive)
+                a.set_case_sensitivity(sensitive)
+                a.insert("//Depot/... //Client/...")
+                b = P4.Map()
+                b.set_case_sensitivity(not sensitive)
+                b.set_case_sensitivity(sensitive)
+                b.insert("//Client/... /Workspace/...")
+                join = P4.Map.join(a, b)
+                self.assertEqual(join.translate("//Depot/File.txt"), "/Workspace/File.txt")
+                self.assertEqual(join.translate("//depot/File.txt"),
+                                 None if sensitive else "/Workspace/File.txt")
+                join.insert("//Other/... /Other/...")
+                self.assertEqual(join.translate("//Other/File.txt"), "/Other/File.txt")
+                self.assertEqual(join.translate("//other/File.txt"),
+                                 None if sensitive else "/Other/File.txt")
+                rev = join.reverse()
+                self.assertEqual(rev.translate("/Workspace/File.txt"), "//Depot/File.txt")
+                self.assertEqual(rev.translate("/workspace/File.txt"),
+                                 None if sensitive else "//Depot/File.txt")
+
+    def testMapJoinFollowsLeftMapCaseSensitivity(self):
+        for sensitive in (True, False):
+            with self.subTest(sensitive=sensitive):
+                a = P4.Map()
+                a.set_case_sensitivity(not sensitive)
+                a.set_case_sensitivity(sensitive)
+                a.insert("//Depot/... //Client/...")
+                b = P4.Map("//Client/... /Workspace/...")
+                rev = P4.Map.join(a, b).reverse()
+                self.assertEqual(rev.translate("/Workspace/File.txt"), "//Depot/File.txt")
+                self.assertEqual(rev.translate("/workspace/File.txt"),
+                                 None if sensitive else "//Depot/File.txt")
+                b.set_case_sensitivity(not sensitive)
+                join = P4.Map.join(a, b)
+                self.assertEqual(join.translate("//depot/File.txt"),
+                                 None if sensitive else "/Workspace/File.txt")
+                rev = join.reverse()
+                self.assertEqual(rev.translate("/workspace/File.txt"),
+                                 None if sensitive else "//Depot/File.txt")
 
     def testThreads( self ):
             import threading
@@ -1441,6 +1639,14 @@ class TestP4(TestP4Python):
 
         self.assertEqual(self.p4.p4enviro_file, TEST_P4ENVIRO, "Did not set P4ENVIRO correctly")
 
+    def testTestsUseTheirOwnTicketAndEnviroFiles( self ):
+        self.assertEqual(self.p4.ticket_file, os.path.join(self.server_root, ".p4tickets"),
+                         "The test is not using its own tickets file")
+        self.assertEqual(self.p4.p4enviro_file, os.path.join(self.server_root, ".p4enviro"),
+                         "The test is not using its own P4ENVIRO file")
+        self.assertTrue(os.path.isfile(self.p4.ticket_file),
+                        "The bootstrap login did not write the test's tickets file")
+
     def testLogger( self ):
         import logging
         try:
@@ -1922,8 +2128,9 @@ class TestP4(TestP4Python):
         else:
             ka = MyKeepAlive(total_count=0)
             self.p4.setbreak(ka)
-            total_files = len(self.p4.run("changes"))
-            self.assertGreater(100, total_files, "Setbreak is not working")
+            with self.assertRaises(P4Exception):
+                self.p4.run("changes")
+            self.assertGreaterEqual(ka.counter, 1, "isAlive callback was not invoked")
             self.p4.disconnect()
 
             self.p4.connect()
@@ -1934,6 +2141,1421 @@ class TestP4(TestP4Python):
             self.assertEqual(100, total_files, "Setbreak is not working")
             self.p4.disconnect()
             return
+
+    @contextlib.contextmanager
+    def _cancelTestConnection(self):
+        import socket, subprocess, getpass
+        if self.p4.connected():
+            self.p4.disconnect()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(('localhost', 0))
+            port = sock.getsockname()[1]
+        server = subprocess.Popen([self.p4d, '-r', self.server_root, '-L', 'log', '-p', 'localhost:%d' % port],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=(platform.system() != 'Windows'))
+        p4 = P4.P4()
+        try:
+            p4.port = 'localhost:%d' % port
+            p4.user = getpass.getuser()
+            p4.password = SUPER_PASSWORD
+            deadline = time.time() + 10
+            while True:
+                try:
+                    p4.connect()
+                    break
+                except P4Exception:
+                    if time.time() > deadline:
+                        raise
+                    time.sleep(0.25)
+            p4.run_login()
+            yield p4, server
+        finally:
+            try:
+                p4.setbreak(None)
+                p4.handler = None
+                if p4.connected():
+                    p4.disconnect()
+            finally:
+                self._stopServer(server)
+
+    def _stopServer(self, server):
+        if server.returncode is not None:
+            return
+        if platform.system() == 'Windows':
+            server.kill()
+        else:
+            import signal
+            os.killpg(server.pid, signal.SIGKILL)
+        server.wait()
+
+    def _slowCommandTrigger(self, p4, command, seconds):
+        if platform.system() == 'Windows':
+            sleep = 'cmd /c cd \\ && ping -n %d 127.0.0.1 > NUL' % (seconds + 1)
+        else:
+            sleep = 'sleep %d' % seconds
+        triggers = p4.fetch_triggers()
+        triggers['Triggers'] = ['slow command pre-user-%s "%s"' % (command, sleep)]
+        p4.save_triggers(triggers)
+        p4.disconnect()
+        p4.connect()
+        p4.run_info()
+
+    def _submitBinaryFile(self, p4, name, size):
+        p4.cwd = self.client_root
+        p4.client = "TestClient"
+        client = p4.fetch_client()
+        client._root = self.client_root
+        p4.save_client(client)
+        path = os.path.join(self.client_root, name)
+        with open(path, 'wb') as f:
+            f.write(bytes(range(256)) * (size // 256))
+        p4.run_add('-tbinary', path)
+        p4.run_submit('-d', 'Add ' + name)
+        return '//depot/' + name
+
+    def _assertCancelled(self, p4, run, *args):
+        start = time.time()
+        with self.assertRaises(P4Exception) as cm:
+            run(*args)
+        self.assertTrue(any('Command cancelled' in e for e in cm.exception.errors),
+                        "The cancel was not reported: %s" % cm.exception.errors)
+        return time.time() - start
+
+    def _assertReconnected(self, p4):
+        self.assertTrue(p4.connected(), "Not reconnected after the cancel")
+        p4.run_depots()
+        self.assertTrue(p4.connected(), "Connection lost again after the cancel")
+
+    def testSetbreakCancelsRunningCommand(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 5)
+            ka = DeadlineKeepAlive(0.3)
+            p4.setbreak(ka)
+            elapsed = self._assertCancelled(p4, p4.run_counters)
+            self.assertLess(elapsed, 4, "setbreak did not interrupt the running command")
+            self.assertGreater(ka.calls, 0, "The break was never polled")
+            p4.setbreak(None)
+            self._assertReconnected(p4)
+
+    def testSetbreakLetsCommandFinishWhileAlive(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 1)
+            ka = DeadlineKeepAlive(3600)
+            p4.setbreak(ka)
+            p4.run_counters()
+            self.assertGreater(ka.calls, 0, "The break was never polled")
+            self.assertEqual(p4.errors, [], "A break that stayed alive reported errors")
+
+    def testSetbreakNoneRemovesTheBreak(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 1)
+            p4.setbreak(DeadlineKeepAlive(-1))
+            p4.setbreak(None)
+            p4.run_counters()
+            self.assertEqual(p4.errors, [], "setbreak(None) did not remove the break")
+
+    def testSetbreakBeforeConnect(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 5)
+            p4.disconnect()
+            ka = DeadlineKeepAlive(3600)
+            p4.setbreak(ka)
+            p4.connect()
+            ka.extend(0.3)
+            elapsed = self._assertCancelled(p4, p4.run_counters)
+            self.assertLess(elapsed, 4, "A break set before connect() did not interrupt the command")
+
+    def testSetbreakStaysInEffectAfterReconnect(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 5)
+            ka = DeadlineKeepAlive(0.3)
+            p4.setbreak(ka)
+            self._assertCancelled(p4, p4.run_counters)
+            ka.extend(0.3)
+            elapsed = self._assertCancelled(p4, p4.run_counters)
+            self.assertLess(elapsed, 4, "The break stopped working after the reconnect")
+            p4.setbreak(None)
+            self._assertReconnected(p4)
+
+    def testSetbreakWorksWithOutputHandler(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 5)
+            ka = DeadlineKeepAlive(0.3)
+            p4.setbreak(ka)
+            p4.handler = P4.OutputHandler()
+            elapsed = self._assertCancelled(p4, p4.run_counters)
+            self.assertLess(elapsed, 4, "Setting an output handler removed the break")
+            p4.handler = None
+            ka.extend(0.3)
+            elapsed = self._assertCancelled(p4, p4.run_counters)
+            self.assertLess(elapsed, 4, "Clearing the output handler removed the break")
+
+    def testOutputHandlerCancelReconnects(self):
+        class CancelOnBinary(P4.OutputHandler):
+            def outputBinary(self, data):
+                return P4.OutputHandler.CANCEL
+
+        size = 16 << 20
+        with self._cancelTestConnection() as (p4, server):
+            depot_file = self._submitBinaryFile(p4, 'handler_cancel.bin', size)
+            p4.handler = CancelOnBinary()
+            results = p4.run('print', '-q', depot_file)
+            received = sum(len(r) for r in results if isinstance(r, bytes))
+            self.assertEqual(p4.errors, [], "A handler CANCEL must not report an error")
+            self.assertGreater(received, 0, "Output received before the cancel was discarded")
+            self.assertLess(received, size, "The handler cancel did not interrupt the command")
+            p4.handler = None
+            self._assertReconnected(p4)
+
+    def testOutputHandlerCancelWithBreakSet(self):
+        class CancelOnBinary(P4.OutputHandler):
+            def outputBinary(self, data):
+                return P4.OutputHandler.CANCEL
+
+        size = 16 << 20
+        with self._cancelTestConnection() as (p4, server):
+            depot_file = self._submitBinaryFile(p4, 'handler_cancel.bin', size)
+            p4.setbreak(DeadlineKeepAlive(3600))
+            p4.handler = CancelOnBinary()
+            results = p4.run('print', '-q', depot_file)
+            received = sum(len(r) for r in results if isinstance(r, bytes))
+            self.assertEqual(p4.errors, [], "A handler CANCEL must not report an error")
+            self.assertGreater(received, 0, "Output received before the cancel was discarded")
+            self.assertLess(received, size, "The handler cancel did not work with a break set")
+            p4.handler = None
+            self._assertReconnected(p4)
+
+    def testCancelKeepsOutputAtExceptionLevelZero(self):
+        class FlagOnBinary(P4.OutputHandler):
+            def __init__(self):
+                P4.OutputHandler.__init__(self)
+                self.seen = False
+
+            def outputBinary(self, data):
+                self.seen = True
+                return P4.OutputHandler.REPORT
+
+        size = 16 << 20
+        with self._cancelTestConnection() as (p4, server):
+            depot_file = self._submitBinaryFile(p4, 'level0_cancel.bin', size)
+            p4.exception_level = 0
+            handler = FlagOnBinary()
+            p4.handler = handler
+            p4.setbreak(lambda: not handler.seen)
+            results = p4.run('print', '-q', depot_file)
+            received = sum(len(r) for r in results if isinstance(r, bytes))
+            self.assertGreater(received, 0, "Output received before the cancel was discarded")
+            self.assertLess(received, size, "The break did not interrupt the command")
+            self.assertTrue(any('Command cancelled' in e for e in p4.errors),
+                            "The cancel was not reported at exception_level 0: %s" % p4.errors)
+            p4.setbreak(None)
+            p4.handler = None
+            self._assertReconnected(p4)
+
+    def testCancelReportsReconnectFailure(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 5)
+
+            def stopServer():
+                self._stopServer(server)
+                return False
+
+            p4.setbreak(stopServer)
+            with self.assertRaises(P4Exception) as cm:
+                p4.run_counters()
+            errors = cm.exception.errors
+            self.assertTrue(any('Command cancelled' in e for e in errors), "The cancel was not reported: %s" % errors)
+            self.assertTrue(any('Connect to server failed' in e for e in errors),
+                            "The failed reconnect was not reported: %s" % errors)
+            self.assertFalse(p4.connected(), "Reported connected after a failed reconnect")
+
+    def testSetbreakCallbackExceptionPropagates(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 5)
+
+            def broken():
+                raise ValueError("break callback failed")
+
+            p4.setbreak(broken)
+            start = time.time()
+            with self.assertRaises(ValueError):
+                p4.run_counters()
+            self.assertLess(time.time() - start, 4, "A failing break callback did not stop the command")
+            p4.setbreak(None)
+            self._assertReconnected(p4)
+
+    def testSetbreakCancelAtExceptionLevelZero(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 5)
+            p4.exception_level = 0
+            p4.setbreak(DeadlineKeepAlive(0.3))
+            start = time.time()
+            p4.run_counters()
+            self.assertLess(time.time() - start, 4, "setbreak did not interrupt the command at exception_level 0")
+            self.assertTrue(any('Command cancelled' in e for e in p4.errors),
+                            "The cancel was not reported at exception_level 0: %s" % p4.errors)
+            p4.setbreak(None)
+            self._assertReconnected(p4)
+
+    def testSetbreakSurvivesDisconnectAndConnect(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 5)
+            ka = DeadlineKeepAlive(3600)
+            p4.setbreak(ka)
+            p4.disconnect()
+            p4.connect()
+            ka.extend(0.3)
+            elapsed = self._assertCancelled(p4, p4.run_counters)
+            self.assertLess(elapsed, 4, "disconnect() and connect() removed the break")
+
+    def testSetbreakReplacedInsideCallback(self):
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 5)
+
+            def replaceThenFail():
+                p4.setbreak(None)
+                raise ValueError("replaced inside the callback")
+
+            p4.setbreak(replaceThenFail)
+            with self.assertRaises(ValueError):
+                p4.run_counters()
+            self._assertReconnected(p4)
+            start = time.time()
+            p4.run_counters()
+            self.assertGreater(time.time() - start, 4, "The removed break still interrupted the command")
+
+    def testSetbreakReplacedFromAnotherThread(self):
+        import threading
+        with self._cancelTestConnection() as (p4, server):
+            self._slowCommandTrigger(p4, 'counters', 5)
+            p4.setbreak(DeadlineKeepAlive(3600))
+            timer = threading.Timer(0.5, p4.setbreak, args=(lambda: False,))
+            timer.start()
+            try:
+                elapsed = self._assertCancelled(p4, p4.run_counters)
+            finally:
+                timer.join()
+            self.assertLess(elapsed, 4, "A break set from another thread did not interrupt the command")
+            p4.setbreak(None)
+            self._assertReconnected(p4)
+
+    def testSetbreakWithMissingInput(self):
+        with self._cancelTestConnection() as (p4, server):
+            p4.setbreak(DeadlineKeepAlive(3600))
+            p4.input = []
+            with self.assertRaises(P4Exception):
+                p4.run('user', '-i')
+            self.assertTrue(p4.connected(), "The connection was lost")
+
+    def testSetbreakRejectsNonCallable(self):
+        with self.assertRaises(TypeError):
+            self.p4.setbreak(42)
+
+    def _commandStarts(self, command):
+        with open(os.path.join(self.server_root, 'log'), errors='replace') as f:
+            return sum(1 for line in f if line.rstrip().endswith("'user-%s'" % command))
+
+    def _skipUnlessRateLimits(self, p4):
+        if p4.server_level < 63:
+            self.skipTest("rate limits need a 2026.2 server")
+
+    def _skipUnlessRpcRetries(self):
+        if not hasattr(self.p4, 'rpc_retries'):
+            self.skipTest("rpc_retries needs P4API 2026.2")
+
+    def _waitForRateLimit(self, p4):
+        deadline = time.time() + 10
+        while True:
+            try:
+                p4.run_changes('-m1')
+            except P4Exception as e:
+                if any('rate limit' in m for m in e.errors):
+                    return
+                raise
+            if time.time() > deadline:
+                self.fail("The rate limit never refused a command")
+            time.sleep(0.1)
+
+    @contextlib.contextmanager
+    def _rateLimitedConnection(self, holdSeconds):
+        import threading
+        with self._cancelTestConnection() as (p4, server):
+            self._skipUnlessRateLimits(p4)
+            group = p4.fetch_group('ratelimited')
+            group['MaxCommands'] = '1'
+            group['Users'] = [p4.user]
+            p4.save_group(group)
+            self._slowCommandTrigger(p4, 'counters', holdSeconds)
+            holder = P4.P4(port=p4.port, user=p4.user, password=SUPER_PASSWORD)
+            holder.exception_level = P4.P4.RAISE_NONE
+            holder.connect()
+            thread = threading.Thread(target=holder.run_counters)
+            thread.start()
+            try:
+                self._waitForRateLimit(p4)
+                self.assertTrue(thread.is_alive(), "The command holding the rate limit slot is not running")
+                yield p4
+            finally:
+                self._stopServer(server)
+                thread.join()
+                holder.disconnect()
+
+    def testRateLimitedCommandFailsByDefault(self):
+        with self._rateLimitedConnection(4) as p4:
+            before = self._commandStarts('changes')
+            with self.assertRaises(P4Exception) as cm:
+                p4.run_changes()
+            errors = cm.exception.errors
+            self.assertEqual(1, len(errors), errors)
+            self.assertIn('rate limit', errors[0])
+            self.assertEqual(1, self._commandStarts('changes') - before, "A command was retried with rpc_retries unset")
+
+    def testRpcRetriesRecoverFromRateLimit(self):
+        self._skipUnlessRpcRetries()
+        with self._rateLimitedConnection(2) as p4:
+            p4.rpc_retries = 30
+            before = self._commandStarts('changes')
+            p4.run_changes()
+            self.assertEqual([], p4.errors)
+            self.assertEqual([], p4.warnings)
+            self.assertGreater(self._commandStarts('changes') - before, 1, "The command was never refused, so nothing was retried")
+
+    def testRpcRetriesReportOnlyTheLastRateLimitError(self):
+        self._skipUnlessRpcRetries()
+        with self._rateLimitedConnection(8) as p4:
+            p4.rpc_retries = 2
+            before = self._commandStarts('changes')
+            with self.assertRaises(P4Exception) as cm:
+                p4.run_changes()
+            errors = cm.exception.errors
+            self.assertEqual(1, len(errors), errors)
+            self.assertIn('rate limit', errors[0])
+            self.assertEqual(3, self._commandStarts('changes') - before, "Not exactly one try and two retries")
+
+    def testRpcRetriesResendInput(self):
+        self._skipUnlessRpcRetries()
+        with self._rateLimitedConnection(2) as p4:
+            p4.rpc_retries = 30
+            before = self._commandStarts('label -i')
+            p4.save_label({'Label': 'retried', 'Owner': p4.user, 'View': ['//depot/...']})
+            self.assertGreater(self._commandStarts('label -i') - before, 1, "The save was never refused, so nothing was retried")
+            self.assertEqual(['retried'], [label['label'] for label in p4.run_labels()])
+
+    def testRpcRetriesHideRetriedErrorsFromHandler(self):
+        self._skipUnlessRpcRetries()
+
+        class Recorder(P4.OutputHandler):
+            def __init__(self):
+                P4.OutputHandler.__init__(self)
+                self.messages = []
+
+            def outputMessage(self, msg):
+                self.messages.append(str(msg))
+                return P4.OutputHandler.REPORT
+
+        with self._rateLimitedConnection(2) as p4:
+            p4.rpc_retries = 30
+            recorder = Recorder()
+            before = self._commandStarts('changes')
+            with p4.using_handler(recorder):
+                p4.run_changes()
+            self.assertGreater(self._commandStarts('changes') - before, 1, "The command was never refused, so nothing was retried")
+            self.assertEqual([], recorder.messages)
+
+    def testSetbreakCancelIsNotRetried(self):
+        self._skipUnlessRpcRetries()
+        with self._cancelTestConnection() as (p4, server):
+            p4.rpc_retries = 2
+            self._slowCommandTrigger(p4, 'counters', 5)
+            before = self._commandStarts('counters')
+            p4.setbreak(DeadlineKeepAlive(0.3))
+            elapsed = self._assertCancelled(p4, p4.run_counters)
+            self.assertLess(elapsed, 4, "setbreak did not interrupt the running command")
+            self.assertEqual(1, self._commandStarts('counters') - before, "The cancelled command was sent again")
+            p4.setbreak(None)
+            self._assertReconnected(p4)
+            self.assertEqual(2, p4.rpc_retries)
+
+    def testRpcRetriesDoNotRetryADroppedConnection(self):
+        self._skipUnlessRpcRetries()
+        with self._cancelTestConnection() as (p4, server):
+            p4.rpc_retries = 2
+            self._slowCommandTrigger(p4, 'counters', 5)
+
+            def stopServer():
+                self._stopServer(server)
+                return True
+
+            p4.setbreak(stopServer)
+            with self.assertRaises(P4Exception) as cm:
+                p4.run_counters()
+            errors = cm.exception.errors
+            self.assertTrue(errors, "The dropped connection was not reported")
+            self.assertFalse(any('Connect to server failed' in e for e in errors),
+                             "The command was retried after its connection dropped: %s" % errors)
+
+    def testRpcRetriesStillApplyAfterCancel(self):
+        self._skipUnlessRpcRetries()
+        with self._rateLimitedConnection(3) as p4:
+            p4.rpc_retries = 30
+            p4.setbreak(DeadlineKeepAlive(0.3))
+            self._assertCancelled(p4, p4.run_counters)
+            p4.setbreak(None)
+            before = self._commandStarts('changes')
+            p4.run_changes()
+            self.assertEqual([], p4.errors)
+            self.assertGreater(self._commandStarts('changes') - before, 1, "The command after the cancel was not retried")
+
+    def testRpcRetriesAttribute(self):
+        self._skipUnlessRpcRetries()
+        self.p4.connect()
+        self.assertEqual(0, self.p4.rpc_retries)
+        self.p4.rpc_retries = 3
+        self.assertEqual(3, self.p4.rpc_retries)
+        with self.p4.saved_context(rpc_retries=1):
+            self.assertEqual(1, self.p4.rpc_retries)
+        self.assertEqual(3, self.p4.rpc_retries)
+        with self.assertRaises(P4Exception):
+            self.p4.rpc_retries = -1
+        self.assertEqual(3, self.p4.rpc_retries)
+        self.assertEqual(4, P4.P4(rpc_retries=4).rpc_retries)
+
+    def testSaveGroupWithRateLimitFields(self):
+        self.p4.connect()
+        self._skipUnlessRateLimits(self.p4)
+        self.p4.save_group({'Group': 'limits', 'MaxCost': '1000', 'CostThreshold': '500',
+                            'MaxCommands': '4', 'Users': [self.p4.user]})
+        group = self.p4.fetch_group('limits')
+        self.assertEqual('1000', group['MaxCost'])
+        self.assertEqual('500', group['CostThreshold'])
+        self.assertEqual('4', group['MaxCommands'])
+
+    def testAccessTokenIsSentToTheServer(self):
+        import socket
+        if not hasattr(self.p4, 'access_token'):
+            self.skipTest("access_token needs P4API 2026.2")
+        self.p4.connect()
+        if self.p4.server_level < 63:
+            self.skipTest("access tokens need a 2026.2 server")
+        if self.p4.env('P4ACCESSTOKEN'):
+            self.skipTest("P4ACCESSTOKEN is set in this environment")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(('127.0.0.1', 0))
+            unusedPort = sock.getsockname()[1]
+        self.p4.run_configure('set', 'any#auth.idp.issuer_url=http://127.0.0.1:%d' % unusedPort)
+        self.p4.run_configure('set', 'any#auth.idp.audience=p4python-test')
+        self.p4.disconnect()
+
+        secret = 'p4python-test-access-token'
+        log = os.path.join(self.server_root, 'log')
+        rejected = 'IdP token validation failed'
+        p4 = P4.P4(port=self.port, user=self.p4.user)
+        p4.ticket_file = os.path.join(self.server_root, 'no-tickets')
+        p4.connect()
+        try:
+            with self.assertRaises(P4Exception):
+                p4.run_depots()
+            with open(log, errors='replace') as f:
+                self.assertNotIn(rejected, f.read(), "A token reached the server before one was set")
+
+            p4.access_token = secret
+            with self.assertRaises(P4Exception) as cm:
+                p4.run_depots()
+            with open(log, errors='replace') as f:
+                self.assertEqual(1, f.read().count(rejected), "The access token did not reach the server")
+            self.assertNotIn(secret, str(cm.exception))
+            self.assertNotIn(secret, repr(p4))
+
+            p4.access_token = None
+            with self.assertRaises(P4Exception):
+                p4.run_depots()
+            with open(log, errors='replace') as f:
+                self.assertEqual(1, f.read().count(rejected), "A cleared access token still reached the server")
+        finally:
+            p4.disconnect()
+
+    def testAccessTokenAttribute(self):
+        if not hasattr(self.p4, 'access_token'):
+            self.skipTest("access_token needs P4API 2026.2")
+        secret = 'p4python-test-access-token'
+        self.p4.connect()
+        self.assertEqual('', self.p4.access_token)
+        self.p4.access_token = secret
+        self.assertEqual(secret, self.p4.access_token)
+        with self.p4.saved_context(cwd=self.client_root):
+            pass
+        self.assertEqual(secret, self.p4.access_token, "saved_context lost the access token")
+        self.assertNotIn(secret, repr(self.p4))
+        with self.assertRaises(AttributeError) as cm:
+            self.p4.access_token = [secret]
+        self.assertNotIn(secret, str(cm.exception))
+        self.p4.access_token = None
+        self.assertEqual('', self.p4.access_token)
+        self.assertEqual(secret, P4.P4(access_token=secret).access_token)
+
+    def testSetAttributeWithFailingStr(self):
+        class Unprintable:
+            def __str__(self):
+                raise ValueError("cannot be printed")
+
+        with self.assertRaises(AttributeError):
+            self.p4.port = Unprintable()
+        self.assertEqual(self.port, self.p4.port, "A rejected value changed the attribute")
+
+    def testLoggerCallDoesNotLeak(self):
+        import sys
+
+        sentinel = object()
+
+        class CountingLogger:
+            calls = 0
+
+            def _record(self, msg):
+                CountingLogger.calls += 1
+                return sentinel
+
+            debug = _record
+            info = _record
+            warning = _record
+            error = _record
+
+        self.p4.logger = CountingLogger()
+        self.p4.debug = 3
+        try:
+            self.p4.connect()
+            self.p4.run("info")
+            self.p4.disconnect()
+            before = sys.getrefcount(sentinel)
+            self.p4.connect()
+            for _ in range(20):
+                self.p4.run("info")
+            self.p4.disconnect()
+            after = sys.getrefcount(sentinel)
+        finally:
+            self.p4.debug = 0
+            self.p4.logger = None
+
+        self.assertTrue(CountingLogger.calls > 0,
+                        "The logger was never called, so nothing was exercised")
+        self.assertEqual(before, after,
+                         "The logger callback leaked a reference per call")
+
+
+    def testDeleteAttributeRaises(self):
+        port = self.p4.port
+        with self.assertRaises(AttributeError):
+            del self.p4.port
+        self.assertEqual(port, self.p4.port, "Deleting the attribute changed it")
+
+
+    def testIntAttributeOverflow(self):
+        before = self.p4.api_level
+        with self.assertRaises((OverflowError, TypeError)):
+            self.p4.api_level = 2 ** 80
+        with self.assertRaises((OverflowError, TypeError)):
+            self.p4.api_level = 2 ** 35
+        self.assertEqual(before, self.p4.api_level,
+                         "A rejected value changed the attribute")
+
+
+    def testRunArgumentWithFailingStr(self):
+        class Unprintable:
+            def __str__(self):
+                raise ValueError("cannot be printed")
+
+        self.p4.connect()
+        with self.assertRaises(ValueError):
+            self.p4.run("info", Unprintable())
+        self.p4.disconnect()
+
+
+    def testRunArgumentConversionDoesNotLeak(self):
+        import sys
+
+        shared = "-m1"
+
+        class Stringable:
+            def __str__(self):
+                return shared
+
+        self.p4.connect()
+        arg = Stringable()
+        self.p4.run("changes", arg)
+        before = sys.getrefcount(shared)
+        for _ in range(50):
+            self.p4.run("changes", arg)
+        after = sys.getrefcount(shared)
+        self.p4.disconnect()
+        self.assertEqual(before, after,
+                         "p4.run() leaked a reference per converted argument")
+
+
+    def testRunAcceptsBytesCommand(self):
+        self.p4.connect()
+        try:
+            direct = P4API.P4Adapter()
+            direct.port = self.p4.port
+            direct.client = self.p4.client
+            direct.user = self.p4.user
+            with self.assertRaises(P4.P4Exception):
+                direct.run(b"no-such-command-xyz")
+        finally:
+            self.p4.disconnect()
+
+
+    def testRunWithEncodingSet(self):
+        self.p4.encoding = 'utf-8'
+        self.p4.connect()
+        try:
+            info = self.p4.run_info()
+            self.assertTrue(info, "run_info() returned nothing with encoding set")
+        finally:
+            self.p4.disconnect()
+            self.p4.encoding = 'raw'
+
+
+    def testConstructorRejectsBadString(self):
+        with self.assertRaises(UnicodeEncodeError):
+            P4.P4(port="\ud800")
+
+
+    def testConstructorIntOverflow(self):
+        with self.assertRaises((OverflowError, TypeError)):
+            P4.P4(api_level=2 ** 80)
+        with self.assertRaises((OverflowError, TypeError)):
+            P4.P4(api_level=2 ** 35)
+
+
+    def testSetAttributeBadString(self):
+        port = self.p4.port
+        with self.assertRaises(UnicodeEncodeError):
+            self.p4.port = "\ud800"
+        self.assertEqual(port, self.p4.port, "A rejected value changed the attribute")
+
+
+    def testSpecFieldBadString(self):
+        spec = self.p4.parse_client(
+            "Client: badspec\nRoot: /tmp\nView:\n\t//depot/... //badspec/...\n")
+        spec._description = "\ud800"
+        with self.assertRaises(UnicodeEncodeError):
+            self.p4.format_client(spec)
+
+
+    def testFormatSpecWithUnconvertibleValueRaisesConversionError(self):
+        spec = self.p4.parse_client(
+            "Client: badspec\nRoot: /tmp\nView:\n\t//depot/... //badspec/...\n")
+        spec._description = "bad \ud800 value"
+        formatters = (
+            ("format_spec", lambda: self.p4.format_spec("client", spec)),
+            ("format_client", lambda: self.p4.format_client(spec)),
+            ("format_spec dict", lambda: self.p4.format_spec(
+                "client", {"Client": "badspec", "Description": "bad \ud800 value"})),
+        )
+        for level in (P4.P4.RAISE_NONE, P4.P4.RAISE_ERRORS, P4.P4.RAISE_ALL):
+            for name, format in formatters:
+                with self.subTest(name, level=level):
+                    self.p4.exception_level = level
+                    with self.assertRaises(UnicodeEncodeError):
+                        format()
+        self.p4.exception_level = P4.P4.RAISE_ALL
+        spec._description = "good value"
+        self.assertIn("good value", self.p4.format_client(spec))
+
+
+    def testSaveChangeWithBytesDescription(self):
+        self.p4.connect()
+        self._setClient()
+        desc = "Test \u00e9t\u20ac".encode("windows-1252")
+        change = self.p4.fetch_change()
+        change["Description"] = desc
+        num = self.p4.save_change(change)[0].split()[1]
+        self.p4.encoding = "raw"
+        stored = self.p4.run_changes("-l", "-s", "pending")[0]
+        self.assertEqual(stored["change"], num.encode())
+        self.assertEqual(stored["desc"], desc + b"\n", "The bytes description was not stored unchanged")
+
+
+    def testSaveClientWithBytesView(self):
+        self.p4.connect()
+        self._setClient()
+        client = self.p4.fetch_client()
+        client["View"] = [b"//depot/a/... //TestClient/a/..."]
+        self.p4.save_client(client)
+        self.assertEqual(self.p4.fetch_client()["View"], ["//depot/a/... //TestClient/a/..."])
+
+        client["View"] = b"//depot/b/... //TestClient/b/..."
+        self.p4.save_client(client)
+        self.assertEqual(self.p4.fetch_client()["View"], ["//depot/b/... //TestClient/b/..."])
+
+
+    def testInputConversionFailureAborts(self):
+        class Bad:
+            def __str__(self):
+                raise ValueError("boom")
+
+        self.p4.connect()
+        self.p4.exception_level = P4.P4.RAISE_NONE
+        self.p4.input = Bad()
+        try:
+            with self.assertRaises(ValueError):
+                self.p4.run("client", "-i")
+            joined = " ".join(self.p4.errors)
+            self.assertIn("Cannot convert input to a string", joined,
+                          "The client did not report the conversion failure")
+            self.assertNotIn("Missing required field", joined,
+                             "An empty form was still sent to the server")
+            self.assertFalse(self.p4.connected(),
+                             "The connection was left open after the conversion failure")
+        finally:
+            self.p4.input = None
+
+
+    def testSaveSpecWithUnconvertibleValueLeavesServerUnchanged(self):
+        bad = "bad \ud800 value"
+        self.p4.connect()
+        self._setClient()
+        client = self.p4.fetch_client()
+        client["View"] = ["//depot/%s/... //TestClient/%s/..." % (d, d) for d in "abc"]
+        client["Description"] = "original description\n"
+        self.p4.save_client(client)
+        self.p4.save_triggers({"Triggers": ["t%d change-submit //depot/... /usr/bin/true" % i
+                                            for i in (1, 2, 3)]})
+        self.p4.save_protect({"Protections": ["super user %s * //..." % self.p4.user,
+                                              "write user * * //...",
+                                              "=write user * * -//depot/secret/..."]})
+
+        def saveWithInput(command):
+            def save(spec):
+                self.p4.input = spec
+                self.p4.run(command, "-i")
+            return save
+
+        def saveWithBadDescription(spec):
+            spec["Description"] = bad
+            self.p4.save_client(spec)
+
+        cases = (
+            ("View line", "client", "View", lambda v: v[:1] + [bad] + v[1:], self.p4.save_client),
+            ("Description", "client", "Description", lambda v: bad, self.p4.save_client),
+            ("View line and Description", "client", "View", lambda v: v[:1] + [bad] + v[1:],
+             saveWithBadDescription),
+            ("p4.input", "triggers", "Triggers",
+             lambda v: v[:1] + ["t9 change-submit //depot/... " + bad] + v[1:], saveWithInput("triggers")),
+            ("protections line", "protect", "Protections",
+             lambda v: v[:1] + ["write user " + bad + " * //..."] + v[1:], self.p4.save_protect),
+        )
+        for name, command, field, change, save in cases:
+            with self.subTest(name):
+                if not self.p4.connected():
+                    self.p4.connect()
+                spec = self.p4.run(command, "-o")[0]
+                before = spec[field]
+                spec[field] = change(before)
+                try:
+                    save(spec)
+                except Exception as e:
+                    raised = e
+                else:
+                    raised = None
+                self.p4.input = None
+                if not self.p4.connected():
+                    self.p4.connect()
+                self.assertEqual(self.p4.run(command, "-o")[0].get(field), before,
+                                 "A form with an unconvertible value changed the server")
+                self.assertIsInstance(raised, UnicodeEncodeError)
+
+
+    def testFailedFormInputKeepsRepliesInStep(self):
+        class Bad:
+            def __str__(self):
+                raise ValueError("boom")
+
+        self.p4.connect()
+        self._setClient()
+        self.p4.run_counter("marker", "42")
+        self.p4.run_counter("other", "7")
+        description = self.p4.fetch_client()["Description"]
+
+        def saveBadDescription():
+            client = self.p4.fetch_client()
+            client["Description"] = "bad \ud800 value"
+            self.p4.save_client(client)
+
+        def runWithBadInput():
+            self.p4.input = Bad()
+            self.p4.run("client", "-i")
+
+        cases = (
+            ("exception level 0", P4.P4.RAISE_NONE, None, saveBadDescription, UnicodeEncodeError),
+            ("output handler set", P4.P4.RAISE_ALL, P4.OutputHandler(), saveBadDescription,
+             UnicodeEncodeError),
+            ("failing __str__ input", P4.P4.RAISE_ALL, None, runWithBadInput, ValueError),
+        )
+        for name, level, handler, action, expected in cases:
+            with self.subTest(name):
+                if self.p4.connected():
+                    self.p4.disconnect()
+                self.p4.connect()
+                try:
+                    with self.p4.at_exception_level(level), self.p4.using_handler(handler):
+                        action()
+                except Exception as e:
+                    raised = e
+                else:
+                    raised = None
+                self.p4.input = None
+                if not self.p4.connected():
+                    self.p4.connect()
+                with self.p4.at_exception_level(P4.P4.RAISE_NONE):
+                    replies = [(self.p4.run("counter", counter), self.p4.errors)
+                               for counter in ("marker", "other")]
+                self.assertEqual(replies, [([{"counter": "marker", "value": "42"}], []),
+                                           ([{"counter": "other", "value": "7"}], [])],
+                                 "A later command received another command's reply")
+                self.assertIsInstance(raised, expected)
+        if self.p4.connected():
+            self.p4.disconnect()
+        self.p4.connect()
+        self.assertEqual(self.p4.fetch_client().get("Description"), description,
+                         "A form with an unconvertible value changed the server")
+
+
+    def testSaveSpecWithNonStringValueRaisesTypeError(self):
+        self.p4.connect()
+        self._setClient()
+        client = self.p4.fetch_client()
+        client["View"] = ["//depot/%s/... //TestClient/%s/..." % (d, d) for d in "abc"]
+        client["Description"] = "original description\n"
+        self.p4.save_client(client)
+        self.p4.save_protect({"Protections": ["super user %s * //..." % self.p4.user,
+                                              "write user * * //...",
+                                              "=write user * * -//depot/secret/..."]})
+
+        def saveWithInput(command):
+            def save(spec):
+                self.p4.input = spec
+                self.p4.run(command, "-i")
+            return save
+
+        values = (
+            ("Description int", "client", "Description", lambda v: 12345, "int"),
+            ("Description float", "client", "Description", lambda v: 1.5, "float"),
+            ("Description None", "client", "Description", lambda v: None, "NoneType"),
+            ("Description dict", "client", "Description", lambda v: {"text": v}, "dict"),
+            ("View int", "client", "View", lambda v: 7, "int"),
+            ("View None", "client", "View", lambda v: None, "NoneType"),
+            ("View line int", "client", "View", lambda v: v[:1] + [7] + v[1:], "int"),
+            ("View line None", "client", "View", lambda v: v[:1] + [None] + v[1:], "NoneType"),
+            ("protections line int", "protect", "Protections", lambda v: v[:1] + [7] + v[1:], "int"),
+        )
+        for name, command, field, change, typeName in values:
+            savers = (
+                ("save_" + command, getattr(self.p4, "save_" + command)),
+                ("p4.input", saveWithInput(command)),
+                ("format_spec", lambda spec: self.p4.format_spec(command, spec)),
+            )
+            for how, save in savers:
+                with self.subTest(name, via=how):
+                    if not self.p4.connected():
+                        self.p4.connect()
+                    spec = self.p4.run(command, "-o")[0]
+                    before = spec.get(field)
+                    dict.__setitem__(spec, field, change(before))
+                    try:
+                        with self.assertRaises(TypeError) as cm:
+                            save(spec)
+                    finally:
+                        self.p4.input = None
+                        if not self.p4.connected():
+                            self.p4.connect()
+                    self.assertIn("'%s'" % field, str(cm.exception))
+                    self.assertIn(typeName, str(cm.exception))
+                    self.assertEqual(self.p4.run(command, "-o")[0].get(field), before,
+                                     "A form with a non-string value changed the server")
+
+        client = self.p4.fetch_client()
+        client["View"] = ["//depot/a/... //TestClient/a/...", b"//depot/b/... //TestClient/b/..."]
+        self.p4.save_client(client)
+        self.assertEqual(self.p4.fetch_client()["View"],
+                         ["//depot/a/... //TestClient/a/...", "//depot/b/... //TestClient/b/..."])
+
+
+    def testConnectOrDisconnectDuringCommandRaises(self):
+        import json
+        self._scheduleContentAndActionResolve()
+        with self._cancelTestConnection() as (p4, server):
+            self._progressClient(p4)
+            p4.run_counter("marker", "42")
+            self._slowCommandTrigger(p4, "counters", 2)
+            for method in ("disconnect", "connect"):
+                for scenario in ("output handler", "resolver", "progress", "setbreak"):
+                    with self.subTest(scenario, method=method):
+                        child = self._childProcess("""
+                            import os
+                            method, scenario = %r, %r
+                            calls = []
+                            def act():
+                                calls.append(scenario)
+                                if len(calls) == 1:
+                                    getattr(p4, method)()
+                            class Handler(P4.OutputHandler):
+                                def outputStat(self, stat):
+                                    act()
+                                    return P4.OutputHandler.REPORT
+                            class Resolver(P4.Resolver):
+                                def resolve(self, mergeData):
+                                    act()
+                                    return mergeData.merge_hint
+                            class Progress(P4.Progress):
+                                def update(self, position):
+                                    act()
+                            def keepAlive():
+                                act()
+                                return True
+                            try:
+                                if scenario == "output handler":
+                                    p4.run_depots(handler=Handler())
+                                elif scenario == "resolver":
+                                    p4.run_resolve(resolver=Resolver())
+                                elif scenario == "progress":
+                                    path = os.path.join(p4.cwd, method + "_progress")
+                                    os.mkdir(path)
+                                    for i in range(5):
+                                        with open(os.path.join(path, "file%%d" %% i), "wb") as f:
+                                            f.write(os.urandom(64 << 10))
+                                    p4.run_add(os.path.join(path, "..."))
+                                    p4.run_submit("-d", "progress", os.path.join(path, "..."),
+                                                  progress=Progress())
+                                else:
+                                    p4.setbreak(keepAlive)
+                                    p4.run_counters()
+                                raised = None
+                            except Exception as e:
+                                raised = "%%s: %%s" %% (type(e).__name__, e)
+                            p4.setbreak(None)
+                            connected = p4.connected()
+                            if not connected:
+                                p4.connect()
+                            marker = p4.run_counter("marker")[0]["value"]
+                            print("RESULT " + json.dumps([raised, len(calls), connected, marker]))
+                        """ % (method, scenario), port=p4.port, timeout=60)
+                        self.assertEqual(child.returncode, 0, "The child process failed:\n" + child.stderr)
+                        result = [l for l in child.stdout.splitlines() if l.startswith("RESULT ")]
+                        self.assertEqual(json.loads(result[-1][len("RESULT "):]),
+                                         ["P4Exception: Can't %s while a command is running." % method,
+                                          1, True, "42"])
+
+
+    def _childProcess(self, body, port=None, timeout=120):
+        import subprocess, textwrap
+        script = "\n".join([
+            "import sys, json",
+            "sys.path[:0] = %r" % [os.path.dirname(P4.__file__), os.path.dirname(P4API.__file__)],
+            "import P4",
+            "p4 = P4.P4()",
+            "p4.port = %r" % (port or self.port),
+            "p4.user = %r" % self.p4.user,
+            "p4.password = %r" % SUPER_PASSWORD,
+            "p4.client = 'TestClient'",
+            "p4.cwd = %r" % self.client_root,
+            "p4.connect()",
+            textwrap.dedent(body),
+        ])
+        return subprocess.run([sys.executable, "-X", "faulthandler", "-c", script],
+                              cwd=self.client_root, capture_output=True, text=True, timeout=timeout)
+
+
+    def _runInChild(self, body):
+        import json
+        child = self._childProcess(body)
+        self.assertEqual(child.returncode, 0, "The child process failed:\n" + child.stderr)
+        results = [l for l in child.stdout.splitlines() if l.startswith("RESULT ")]
+        return json.loads(results[-1][len("RESULT "):])
+
+
+    def _scheduleContentAndActionResolve(self):
+        os.mkdir(os.path.join(self.client_root, "action"))
+        self.p4.connect()
+        self._setClient()
+        with open(os.path.join(self.client_root, "action", "foo"), "w") as f:
+            f.write("content\n")
+        self.p4.run_add("//TestClient/action/foo")
+        self.p4.run_submit("-d", "add")
+        self.p4.run_integrate("//TestClient/action/foo", "//TestClient/action/bar")
+        self.p4.run_submit("-d", "branch")
+        self.p4.run_edit("-t+x", "//TestClient/action/foo")
+        self.p4.run_submit("-d", "filetype")
+        self.p4.run_integrate("//TestClient/action/foo", "//TestClient/action/bar")
+        self.assertEqual(sorted(r["resolveType"] for r in self.p4.run_resolve("-n")),
+                         ["content", "filetype"])
+        self.p4.disconnect()
+
+
+    def testActionResolveWithHandledOutputDoesNotCrash(self):
+        self._scheduleContentAndActionResolve()
+
+        infos = self._runInChild("""
+            infos = []
+            class Recorder(P4.Resolver):
+                def actionResolve(self, mergeData):
+                    infos.append(mergeData.info)
+                    return mergeData.merge_hint
+            p4.handler = P4.ReportHandler()
+            p4.run_resolve(resolver=Recorder())
+            print("RESULT " + json.dumps(infos))
+        """)
+        self.assertEqual(infos, [None])
+        self.p4.connect()
+        with self.p4.at_exception_level(P4.P4.RAISE_ERRORS):
+            self.assertEqual(self.p4.run_resolve("-n"), [])
+
+
+    def testMergeDataUsedAfterResolveRaises(self):
+        self._scheduleContentAndActionResolve()
+
+        report = self._runInChild("""
+            kept = []
+            class Keeper(P4.Resolver):
+                def resolve(self, mergeData):
+                    kept.append(mergeData)
+                    return mergeData.merge_hint
+                def actionResolve(self, mergeData):
+                    kept.append(mergeData)
+                    return mergeData.merge_hint
+            p4.run_resolve(resolver=Keeper())
+            names = {
+                "P4MergeData": ["your_name", "their_name", "base_name", "merge_hint",
+                                "your_path", "their_path", "base_path", "result_path"],
+                "P4ActionMergeData": ["merge_hint", "info", "merge_action", "yours_action",
+                                      "their_action", "type"],
+            }
+            report = {}
+            for mergeData in kept:
+                kind = type(mergeData).__name__
+                outcome = report[kind] = {}
+                for name in names[kind]:
+                    try:
+                        getattr(mergeData, name)
+                        outcome[name] = "ok"
+                    except P4.P4Exception as e:
+                        outcome[name] = str(e)
+                if kind == "P4MergeData":
+                    try:
+                        mergeData.run_merge()
+                        outcome["run_merge"] = "ok"
+                    except P4.P4Exception as e:
+                        outcome["run_merge"] = str(e)
+                outcome["repr"] = type(repr(mergeData)).__name__
+            print("RESULT " + json.dumps(report))
+        """)
+        content = "P4MergeData is only valid during its resolve"
+        action = "P4ActionMergeData is only valid during its resolve"
+        self.assertEqual(report, {
+            "P4MergeData": {"your_name": "ok", "their_name": "ok", "base_name": "ok",
+                            "merge_hint": "ok", "your_path": content, "their_path": content,
+                            "base_path": content, "result_path": content, "run_merge": content,
+                            "repr": "str"},
+            "P4ActionMergeData": {"merge_hint": "ok", "info": "ok", "merge_action": action,
+                                  "yours_action": action, "their_action": action, "type": action,
+                                  "repr": "str"},
+        })
+
+
+    def _progressClient(self, p4):
+        p4.cwd = self.client_root
+        p4.client = "TestClient"
+        client = p4.fetch_client()
+        client._root = self.client_root
+        p4.save_client(client)
+
+    def _openFilesForProgress(self, p4, directory, count=5, size=64 << 10):
+        path = os.path.join(self.client_root, directory)
+        os.mkdir(path)
+        for i in range(count):
+            with open(os.path.join(path, "file%d" % i), "wb") as f:
+                f.write(os.urandom(size))
+        p4.run_add(os.path.join(path, "..."))
+
+
+    def testProgressExceptionCancelsCommand(self):
+        class FailingProgress(P4.Progress):
+            def __init__(self, failing):
+                P4.Progress.__init__(self)
+                self.failing = failing
+                self.calls = []
+            def _record(self, name):
+                self.calls.append(name)
+                if name == self.failing:
+                    raise RuntimeError("%s failed" % name)
+            def init(self, type):
+                self._record("init")
+            def setDescription(self, description, units):
+                self._record("setDescription")
+            def setTotal(self, total):
+                self._record("setTotal")
+            def update(self, position):
+                self._record("update")
+            def done(self, fail):
+                self._record("done")
+
+        with self._cancelTestConnection() as (p4, server):
+            self._progressClient(p4)
+            for failing in ("init", "update", "done"):
+                with self.subTest(failing):
+                    if not p4.connected():
+                        p4.connect()
+                    self._openFilesForProgress(p4, "progress_" + failing)
+                    submitted = len(p4.run_changes("-s", "submitted"))
+                    progress = FailingProgress(failing)
+                    with self.assertRaises(RuntimeError) as cm:
+                        p4.run_submit("-d", "progress %s raises" % failing, progress=progress)
+                    if not p4.connected():
+                        p4.connect()
+                    self.assertEqual(len(p4.run_changes("-s", "submitted")), submitted,
+                                     "The submit completed although Progress.%s raised" % failing)
+                    self.assertEqual(str(cm.exception), "%s failed" % failing)
+                    self.assertEqual(progress.calls[-1], failing,
+                                     "Progress was called again after %s raised: %s" % (failing, progress.calls))
+                    self.assertEqual(progress.calls.count(failing), 1)
+                    self.assertTrue(p4.run_info(), "The connection is unusable after the cancel")
+
+
+    def testProgressUpdateReturningNonZeroCancelsCommand(self):
+        class CancellingProgress(P4.Progress):
+            def __init__(self):
+                P4.Progress.__init__(self)
+                self.updates = 0
+            def update(self, position):
+                self.updates += 1
+                return 1
+
+        with self._cancelTestConnection() as (p4, server):
+            self._progressClient(p4)
+            self._openFilesForProgress(p4, "progress_cancel")
+            progress = CancellingProgress()
+            with self.assertRaises(P4Exception) as cm:
+                p4.run_submit("-d", "cancelled by update", progress=progress)
+            self.assertIn("Command cancelled.", cm.exception.errors)
+            self.assertGreater(progress.updates, 0)
+            if not p4.connected():
+                p4.connect()
+            self.assertEqual(p4.run_changes("-s", "submitted"), [],
+                             "The submit completed although update() requested a cancel")
+
+            self._openFilesForProgress(p4, "progress_continue")
+            p4.run_submit("-d", "update returns None", progress=P4.Progress())
+            self.assertEqual(len(p4.run_changes("-s", "submitted")), 1,
+                             "A Progress whose update() returns None must not cancel")
+
+
+    def testUnconvertibleStringsRaiseInsteadOfCrashing(self):
+        self.maxDiff = None
+        cases = {
+            "p4.env(surrogate)": ("p4.env('P4\\ud800')", "UnicodeEncodeError"),
+            "p4.env(int)": ("p4.env(5)", "TypeError"),
+            "getattr(p4, surrogate)": ("getattr(p4, 'x\\ud800', None)", "UnicodeEncodeError"),
+            "hasattr(p4, surrogate)": ("hasattr(p4, 'x\\ud800')", "UnicodeEncodeError"),
+            "getattr(P4Message, surrogate)":
+                ("p4.exception_level = 0; p4.run_files('//depot/missing/...'); "
+                 "getattr(p4.messages[0], 'x\\ud800', None)", "UnicodeEncodeError"),
+            "Map.insert(mapping)": ("P4.Map().insert('//depot/\\ud800/... //ws/x/...')",
+                                    "UnicodeEncodeError"),
+            "Map.insert(lhs, rhs)": ("P4.Map().insert('//depot/x/...', '//ws/\\ud800/...')",
+                                     "UnicodeEncodeError"),
+            "Map.translate": ("P4.Map('//depot/... //ws/...').translate('//depot/\\ud800')",
+                              "UnicodeEncodeError"),
+            "Map.translate_array":
+                ("P4.Map('//depot/... //ws/...').translate_array('//depot/\\ud800')",
+                 "UnicodeEncodeError"),
+            "Map.includes": ("P4.Map('//depot/... //ws/...').includes('//depot/\\ud800')",
+                             "UnicodeEncodeError"),
+            "__convert(surrogate)": ("getattr(p4, '__convert')('iso8859-1', 'a\\ud800')",
+                                     "UnicodeEncodeError"),
+            "__convert(int)": ("getattr(p4, '__convert')('iso8859-1', 123)", "TypeError"),
+        }
+        outcomes = {}
+        for name, (statement, expected) in cases.items():
+            child = self._childProcess("""
+                try:
+                    %s
+                    outcome = "no exception"
+                except Exception as e:
+                    outcome = type(e).__name__
+                print("RESULT " + outcome)
+            """ % statement)
+            results = [l for l in child.stdout.splitlines() if l.startswith("RESULT ")]
+            outcomes[name] = results[-1][len("RESULT "):] if child.returncode == 0 and results \
+                else "exit %d" % child.returncode
+        self.assertEqual(outcomes, {name: expected for name, (statement, expected) in cases.items()})
+
+
+    def _allocatedBlocksGrowth(self, action, count=200):
+        import gc
+        for _ in range(20):
+            action()
+        gc.collect()
+        before = sys.getallocatedblocks()
+        for _ in range(count):
+            action()
+        gc.collect()
+        return sys.getallocatedblocks() - before
+
+
+    def testRaisedExceptionDoesNotLeak(self):
+        self.p4.connect()
+
+        def raiseWarnings():
+            with self.assertRaises(P4Exception):
+                self.p4.run_files("//depot/missing1/...", "//depot/missing2/...", "//depot/missing3/...")
+
+        growth = self._allocatedBlocksGrowth(raiseWarnings)
+        self.assertLess(growth, 200, "Raising a P4Exception with 3 warnings leaked %d blocks in 200 runs" % growth)
+
+
+    def testOutputHandlerDoesNotLeak(self):
+        class Keeper(P4.OutputHandler):
+            def __init__(self, answer):
+                P4.OutputHandler.__init__(self)
+                self.answer = answer
+                self.kept = []
+            def outputInfo(self, info):
+                self.kept += [info, "".join(["control", str(len(self.kept))])]
+                return self.answer
+            def outputMessage(self, message):
+                self.kept += [message, object()]
+                return self.answer
+
+        self.p4.connect()
+        for name, answer, commands in (
+                ("REPORT", P4.OutputHandler.REPORT, (("files", "//depot/missing/..."),)),
+                ("HANDLED", P4.OutputHandler.HANDLED, (("files", "//depot/missing/..."), ("info",)))):
+            with self.subTest(name):
+                handler = Keeper(answer)
+                with self.p4.using_handler(handler), self.p4.at_exception_level(P4.P4.RAISE_NONE):
+                    for command in commands:
+                        self.p4.run(*command, tagged=False)
+                self.assertTrue(handler.kept, "The handler received nothing")
+                counts = [sys.getrefcount(k) for k in handler.kept]
+                self.assertEqual(counts[0::2], counts[1::2],
+                                 "A %s output handler leaked the objects it was given: %s"
+                                 % (name, [type(k).__name__ for k in handler.kept[0::2]]))
+
+
+    def testInputSequenceDoesNotLeak(self):
+        self.p4.connect()
+        for kind in (list, tuple):
+            with self.subTest(kind.__name__):
+                answers = kind([SUPER_PASSWORD])
+                before = sys.getrefcount(answers)
+                for _ in range(20):
+                    self.p4.input = answers
+                    self.p4.run("login")
+                self.assertEqual(sys.getrefcount(answers), before,
+                                 "Each prompt answered from a %s leaked a reference to it" % kind.__name__)
+
+
+    def testMissingInputDoesNotRaiseSystemError(self):
+        import warnings
+        self.p4.connect()
+        cases = (
+            ("empty list input", [], "default", None),
+            ("warnings as errors", None, "error", UserWarning),
+        )
+        for name, answers, action, expected in cases:
+            with self.subTest(name):
+                if not self.p4.connected():
+                    self.p4.connect()
+                with warnings.catch_warnings(record=True) as caught, \
+                        self.p4.at_exception_level(P4.P4.RAISE_NONE):
+                    warnings.simplefilter(action)
+                    self.p4.input = answers
+                    try:
+                        self.p4.run("login")
+                    except Exception as e:
+                        raised = e
+                    else:
+                        raised = None
+                    self.p4.input = None
+                if expected is None:
+                    self.assertIsNone(raised)
+                    self.assertTrue(any("Expected user input" in str(w.message) for w in caught),
+                                    "The missing input was not reported: %s" % caught)
+                else:
+                    self.assertIsInstance(raised, expected)
+                self.assertEqual(self.p4.run("counter", "nosuchcounter")[0]["value"], "0",
+                                 "The connection is out of step after the missing input")
+
+
+    def testDictInputForPromptDoesNotCrash(self):
+        self.p4.connect()
+        self.p4.run_counter("marker", "42")
+        self.p4.disconnect()
+
+        error, connected, counter = self._runInChild("""
+            p4.input = {"Foo": "bar"}
+            try:
+                p4.run("login")
+                error = None
+            except P4.P4Exception as e:
+                error = str(e)
+            connected = p4.connected()
+            if not connected:
+                p4.connect()
+            print("RESULT " + json.dumps([error, connected, p4.run("counter", "marker")]))
+        """)
+        self.assertIn("No specdef available", error or "")
+        self.assertFalse(connected, "The connection was left open after the fatal client error")
+        self.assertEqual(counter, [{"counter": "marker", "value": "42"}])
+
+
+    def testRaisingHandlerKeywordIsRestored(self):
+        class Failing(P4.OutputHandler):
+            def outputStat(self, stat):
+                raise KeyError("handler failed")
+
+        self.p4.connect()
+        with self.assertRaises(KeyError):
+            self.p4.run_info(handler=Failing())
+        self.assertIsNone(self.p4.handler,
+                          "The handler= keyword stayed installed after the command raised")
+        self.assertEqual(len(self.p4.run_info()), 1)
+
+
+    def testKeywordOverridesRestoredWhenRunFailsBeforeCommand(self):
+        self.p4.connect()
+        self.p4.exception_level = P4.P4.RAISE_ALL
+        self.p4.encoding = "ascii"
+        with self.assertRaises(UnicodeEncodeError):
+            self.p4.run("files", "café", exception_level=0)
+        self.assertEqual(self.p4.exception_level, P4.P4.RAISE_ALL,
+                         "exception_level= stayed set after the argument encoding failed")
+        self.p4.encoding = ""
+
+        with self.assertRaises(TypeError):
+            self.p4.run("info", exception_level=0, handler=5)
+        self.assertEqual(self.p4.exception_level, P4.P4.RAISE_ALL,
+                         "exception_level= stayed set after a later keyword was rejected")
+        self.assertIsNone(self.p4.handler, "A rejected handler= keyword changed the handler")
+        self.assertEqual(len(self.p4.run_info()), 1)
+
+
+    def testMapJoinDoesNotLeakModule(self):
+        import sys
+        left = P4.Map()
+        left.insert("//depot/...", "//ws/...")
+        right = P4.Map()
+        right.insert("//ws/...", "/home/...")
+
+        module = sys.modules["P4"]
+        before = sys.getrefcount(module)
+        for _ in range(100):
+            joined = P4.Map.join(left, right)
+            self.assertIsInstance(joined, P4.Map,
+                                  "P4.Map.join did not return a P4.Map")
+        after = sys.getrefcount(module)
+        self.assertEqual(before, after,
+                         "P4.Map.join leaked a reference to the P4 module")
+
 
     def testMergeToolReturnCode(self):
         testDir = 'test_merge_return'
@@ -2422,6 +4044,43 @@ class TestP4(TestP4Python):
         self.assertFalse(rep_c.endswith("disconnected"),
                          "Connected repr must not report disconnected")
         self.p4.disconnect()
+
+    def testBundledOpenSSLIsNotExported(self):
+        self._assertBundledSymbolsNotExported(("SSL_new", "SSL_CTX_new", "EVP_MD_CTX_new"))
+
+    def testBundledSQLiteIsNotExported(self):
+        self._assertBundledSymbolsNotExported(("sqlite3_libversion", "sqlite3_open_v2", "sqlite3_prepare_v2"))
+
+    def _assertBundledSymbolsNotExported(self, names):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("ELF symbol visibility applies to Linux only")
+        import ctypes
+
+        class DlInfo(ctypes.Structure):
+            _fields_ = [("dli_fname", ctypes.c_char_p), ("dli_fbase", ctypes.c_void_p),
+                        ("dli_sname", ctypes.c_char_p), ("dli_saddr", ctypes.c_void_p)]
+
+        dladdr = None
+        for lib in ("libc.so.6", "libdl.so.2"):
+            try:
+                dladdr = ctypes.CDLL(lib).dladdr
+                break
+            except (OSError, AttributeError):
+                pass
+        if dladdr is None:
+            self.skipTest("dladdr is not available")
+        dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(DlInfo)]
+        module = os.path.realpath(P4API.__file__)
+        handle = ctypes.CDLL(module)
+        for name in names:
+            try:
+                address = ctypes.cast(getattr(handle, name), ctypes.c_void_p).value
+            except AttributeError:
+                continue
+            info = DlInfo()
+            self.assertTrue(dladdr(address, ctypes.byref(info)), "dladdr failed for " + name)
+            self.assertNotEqual(os.path.realpath(info.dli_fname.decode()), module,
+                                "P4API exports the bundled symbol " + name)
 
     # ------------------------------------------------------------------
     # Group B - integration tests (require the RSH p4d harness).

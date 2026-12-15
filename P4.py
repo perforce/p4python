@@ -7,7 +7,7 @@ from __future__ import print_function
     This uses the Python type P4API.P4Adapter, which is a wrapper for the
     Perforce ClientApi object.
     
-    $Id: //depot/main/p4-python/P4.py#117 $
+    $Id: //depot/main/p4-python/P4.py#123 $
     
     #*******************************************************************************
     # Copyright (c) 2007-2010, Perforce Software, Inc.  All rights reserved.
@@ -181,8 +181,8 @@ class Spec(dict):
         return self.__fields
     
     def __setitem__(self, key, value):
-        if not isinstance(value, str) and not isinstance(value, list):
-            raise P4Exception("Illegal value of type %s, must be string or list" % value.__class__)
+        if not isinstance(value, (str, bytes, list)):
+            raise P4Exception("Illegal value of type %s, must be string, bytes or list" % value.__class__)
         if key in self or self.__fields == None:
             dict.__setitem__(self, key, value)
         elif str(key).lower() in self.__fields:
@@ -691,25 +691,31 @@ class P4(P4API.P4Adapter):
             resultLogging= False
             del kargs["resultLogging"]
         
-        for (k,v) in list(kargs.items()):
-            context[k] = getattr(self, k)
-            setattr(self, k, v)
-                
-        flatArgs = self.__flatten(args)
+        try:
+            for (k,v) in list(kargs.items()):
+                old = getattr(self, k)
+                setattr(self, k, v)
+                context[k] = old
 
-        if self.logger:
-            self.logger.info("p4 " + " ".join(str(x) for x in flatArgs))
-        
-        # if encoding is set, translate to Bytes
-        if hasattr(self,"encoding") and self.encoding and not self.encoding == 'raw':
-            result = []
-            for s in flatArgs:
-                if isinstance(s, str):
-                    result.append( s.encode(self.encoding) )
-                else:
-                    result.append(s)
-            flatArgs = result
-        
+            flatArgs = self.__flatten(args)
+
+            if self.logger:
+                self.logger.info("p4 " + " ".join(str(x) for x in flatArgs))
+
+            # if encoding is set, translate to Bytes
+            if hasattr(self,"encoding") and self.encoding and not self.encoding == 'raw':
+                result = []
+                for s in flatArgs:
+                    if isinstance(s, str):
+                        result.append( s.encode(self.encoding) )
+                    else:
+                        result.append(s)
+                flatArgs = result
+        except BaseException:
+            for (k,v) in list(context.items()):
+                setattr( self, k, v)
+            raise
+
         try:
             result = P4API.P4Adapter.run(self, *flatArgs)
         except P4Exception as e:
@@ -718,6 +724,10 @@ class P4(P4API.P4Adapter):
             for (k,v) in list(context.items()):
                 setattr( self, k, v)
             raise e
+        except BaseException:
+            for (k,v) in list(context.items()):
+                setattr( self, k, v)
+            raise
         
         if self.logger:
             self.log_messages()
@@ -770,7 +780,8 @@ class P4(P4API.P4Adapter):
             self.input = password
             del kargs["password"]
         else:
-            self.input = self.password
+            password = self.password
+            self.input = self._password2 or password
         return self.run("login", *args, **kargs)
     
     def run_password( self, oldpass, newpass, *args, **kargs ):
@@ -1040,7 +1051,7 @@ class Map(P4API.P4Map):
         return self.translate(*args) != None
     
     def reverse(self):
-        return Map(P4API.P4Map.reverse(self).as_array())
+        return P4API.P4Map.reverse(self)
     
     def insert(self, *args):
         """Insert an argument to the map. The argument can be:

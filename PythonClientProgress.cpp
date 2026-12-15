@@ -33,7 +33,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  * Description	: C++ Subclass for ClientProgress used by Python ClientProgress.
  * 		  Allows Perforce API to indicate progress of calls to P4Python
  *
- * 		  $Id: //depot/main/p4-python/PythonClientProgress.cpp#6 $
+ * 		  $Id: //depot/main/p4-python/PythonClientProgress.cpp#7 $
  *
  ******************************************************************************/
 
@@ -65,6 +65,9 @@ PythonClientProgress::PythonClientProgress(PythonClientUser *clientUser, PyObjec
 {
     EnsurePythonLock guard;
 
+    if( ui->HasPendingException() )
+	return;
+
     PyObject * res = PyObject_CallMethod( this->progress , (char*) "init", (char*)"i", type );
     if( res ) {
 	Py_DECREF( res );
@@ -73,6 +76,7 @@ PythonClientProgress::PythonClientProgress(PythonClientUser *clientUser, PyObjec
 	PyObject *excType, *excValue, *excTb;
 	PyErr_Fetch(&excType, &excValue, &excTb);
 	ui->SetPendingException(excType, excValue, excTb);
+	ui->Cancel( false );
     }
 }
 
@@ -86,6 +90,9 @@ void PythonClientProgress::Description( const StrPtr *desc, int units )
 {
     EnsurePythonLock guard;
 
+    if( ui->HasPendingException() )
+	return;
+
     PyObject * res = PyObject_CallMethod( this->progress , (char*) "setDescription", (char*)"si", desc->Text(), units );
     if( res ) {
 	Py_DECREF( res );
@@ -94,12 +101,16 @@ void PythonClientProgress::Description( const StrPtr *desc, int units )
 	PyObject *excType, *excValue, *excTb;
 	PyErr_Fetch(&excType, &excValue, &excTb);
 	ui->SetPendingException(excType, excValue, excTb);
+	ui->Cancel( false );
     }
 }
 
 void PythonClientProgress::Total( long total )
 {
     EnsurePythonLock guard;
+
+    if( ui->HasPendingException() )
+	return;
 
     PyObject * res = PyObject_CallMethod( this->progress , (char*) "setTotal", (char*)"i", total );
     if( res ) {
@@ -109,6 +120,7 @@ void PythonClientProgress::Total( long total )
 	PyObject *excType, *excValue, *excTb;
 	PyErr_Fetch(&excType, &excValue, &excTb);
 	ui->SetPendingException(excType, excValue, excTb);
+	ui->Cancel( false );
     }
 
 }
@@ -117,14 +129,20 @@ int PythonClientProgress::Update( long pos )
 {
     EnsurePythonLock guard;
 
+    if( ui->HasPendingException() )
+	return 1;
+
     PyObject * result = PyObject_CallMethod( this->progress , (char*) "update", (char*)"l", pos );
     if( result == NULL ) { // exception thrown
 	PyObject *excType, *excValue, *excTb;
 	PyErr_Fetch(&excType, &excValue, &excTb);
 	ui->SetPendingException(excType, excValue, excTb);
+	ui->Cancel( false );
 	return 1;
     }
     else {
+	if( PyLong_Check( result ) && PyObject_IsTrue( result ) == 1 )
+	    ui->Cancel( true );
 	Py_DECREF( result );
     }
 
@@ -135,6 +153,9 @@ void PythonClientProgress::Done( int fail )
 {
     EnsurePythonLock guard;
 
+    if( ui->HasPendingException() )
+	return;
+
     PyObject * res = PyObject_CallMethod( this->progress , (char*) "done", (char*)"i", fail );
     if( res ) {
 	Py_DECREF( res );
@@ -143,6 +164,7 @@ void PythonClientProgress::Done( int fail )
 	PyObject *excType, *excValue, *excTb;
 	PyErr_Fetch(&excType, &excValue, &excTb);
 	ui->SetPendingException(excType, excValue, excTb);
+	ui->Cancel( false );
     }
 }
 

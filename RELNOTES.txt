@@ -1,7 +1,7 @@
                             Release Notes for
                        P4Python, P4 API for Python
 
-                             Version 2026.1
+                             Version 2026.2
 
 Introduction
 
@@ -20,18 +20,6 @@ Introduction
 
     >>> import P4
     >>> print(P4.P4.identify())
-
---------------------------------------------------------------------------
-
-Important End-of-Life Notice
-
-    This major release of P4Python would be the last to provide wheels for and
-    test against Windows 10. This is part of our commitment to focus on
-    supported technology platforms.
-
-    This release of P4Python would be the last to support and test against
-    Python 3.10, which is in EOL status. This is part of our commitment to
-    focus on supported technology platforms.
 
 --------------------------------------------------------------------------
 
@@ -62,8 +50,8 @@ Installation
 
       python3 -m pip install --upgrade p4python
 
-    P4Python is distributed as a binary wheels for Python 3.10,
-    3.11, 3.12, 3.13 and 3.14. In order for the binary wheel to be used, the ABI 
+    P4Python is distributed as binary wheels for Python 3.11,
+    3.12, 3.13, 3.14 and 3.15. In order for the binary wheel to be used, the ABI 
     tag needs to match. This often requires updated pip, to do so issue:
 
       python3 -m pip install --upgrade pip
@@ -87,25 +75,20 @@ Installation
     If you need to install P4Python for a specific Python version, 
     the following packages are available:
 
-    RHEL/Rocky Linux 8
-        perforce-p4python3-python3.8
-        perforce-p4python3-python3.9
-
     RHEL/Rocky Linux 9
         perforce-p4python3-python3.9
 
     RHEL/Rocky Linux 10
         perforce-p4python3-python3.12
 
-    Ubuntu 20.04
-        perforce-p4python3-python3.8
-        perforce-p4python3-python3.9
-
     Ubuntu 22.04
         perforce-p4python3-python3.10
 
     Ubuntu 24.04
         perforce-p4python3-python3.12
+
+    Ubuntu 26.04
+        perforce-p4python3-python3.14
 
   Installing P4Python for Maya.
 
@@ -143,28 +126,28 @@ Compatibility Statements
 
   Server Compatibility
 
-    This release of P4Python supports the 2026.1 P4 Server.
+    This release of P4Python supports the 2026.2 P4 Server.
     Older releases might work but are not supported.
 
   API Compatibility
 
-    This release of P4Python requires at least 2026.1 P4 C/C++ API
-    (2026.1/2951233). Older releases will not compile and are not supported.
+    This release of P4Python requires at least 2026.2 P4 C/C++ API
+    (2026.2/3151160). Older releases will not compile and are not supported.
 
   Python Compatibility
 
     This release of P4Python is supported building from source with 
-    Python 3.10, 3.11, 3.12, 3.13 and 3.14.
+    Python 3.11, 3.12, 3.13, 3.14 and 3.15.
 
     For detailed compatibility, please check the following table:
 
     Python Release | P4Python Release
     ======================================
-    3.10           | 2022.1 or later
     3.11           | 2022.2 or later
     3.12           | 2023.1 or later
     3.13           | 2024.2 or later
     3.14           | 2025.2 or later
+    3.15           | 2026.2 or later
 
   OpenSSL Compatibility
 
@@ -174,7 +157,7 @@ Compatibility Statements
     Beginning with the 2017.1 release of the P4 C/C++ API, the dependency on
     OpenSSL is now enforced and the SSL stub library has been removed.
     Executables linked against the P4 C/C++ API libraries must also be linked against
-    real OpenSSL libraries. The 2026.1 server requires OpenSSL 3.x.x. 
+    real OpenSSL libraries. The 2026.2 server requires OpenSSL 3.5.x.
     It is recommended to use the latest available patch version.
 
   Platform Compatibility
@@ -183,15 +166,15 @@ Compatibility Statements
 
     Windows for Intel(x86, x86_64)
         Server 2016, 2019, 2022, 2025
-        Windows 10, 11
+        Windows 11
     Mac OS
         11, 12 (x86_64)
         12, 13, 14, 15, 26 (ARM64)
     Linux kernel 2.6+ for Intel(x86, x86_64)
-        Ubuntu 22.04, 24.04
+        Ubuntu 22.04, 24.04, 26.04
         Rocky Linux 9.1, 10
     Linux kernel 2.6+ for ARM(aarch64)
-        Ubuntu 22.04, 24.04
+        Ubuntu 22.04, 24.04, 26.04
         Rocky Linux 9.4, 10
 
     The above platforms are tested and subject to regression testing on a 
@@ -249,6 +232,9 @@ Attributes
   Most attributes can be set and read. Attributes are strings unless
   noted otherwise.
 
+    access_token        Access token for a user managed by an identity
+                        provider (requires P4 C/C++ API 2026.2)
+
     api_level           API compatibility level, INTEGER
 
     charset             The character set to use. String,
@@ -286,6 +272,10 @@ Attributes
     port                Value of P4PORT
 
     prog                Name of the script, shown in the server log
+
+    rpc_retries         Number of times to retry a command refused by the
+                        server's rate limit (requires P4 C/C++ API 2026.2),
+                        INTEGER
 
     server_level        Returns the server level (Read-Only)
 
@@ -325,6 +315,72 @@ Key to symbols used in change notes below.
     * -- requires new P4Python
    ** -- requires new P4 server program
   *** -- requires new P4 C/C++ API
+
+--------------------------------------------------------------------------
+
+New functionalities in 2026.2 (2026.2/3176729) (2026/12/10)
+
+    #3138274 (Job #142112) * ** ***
+        Built P4Python with P4 C/C++ API 2026.2.
+        Updated the stored spec templates to match the 2026.2 P4 Server
+        specs: the group spec adds the MaxCost, CostThreshold and
+        MaxCommands fields, and the user spec AuthMethod field accepts idp.
+
+    #3143387 (Job #140341) *
+        p4.setbreak() now reports a cancel as "Command cancelled." and
+        reconnects. It can be set before connect() and works alongside an
+        output handler.
+
+    #3144081 (Job #142121) * ** ***
+        Added p4.rpc_retries to retry commands refused by the server's rate
+        limit, and p4.access_token to connect with an access token.
+
+    #3150040 (Job #140529) *
+        Added support for Python 3.15
+
+    #3153674 (Job #141683)
+        Added support for Ubuntu 26.04
+
+    #3155247 (Job #132028) *
+        Spec fields now accept bytes values, which are sent unchanged, so a
+        changelist description can use a non-UTF-8 encoding.
+
+    #3156028 (Job #143419) *
+        The P4Python wheels are now built with OpenSSL 3.5 (3.5.9), as
+        OpenSSL 3.0 has reached end of life. The Linux .deb and .rpm
+        packages continue to use the distribution's OpenSSL.
+
+Bugs fixed in 2026.2 (2026.2/3176729) (2026/12/10)
+
+    #3136543 (Job #142718) *
+        p4.run_login() now answers the login prompt with the password set in
+        p4.password or P4PASSWD, not a ticket, so logging in again works.
+
+    #3142456 (Job #139675) *
+        P4.Map can now be made case-sensitive or case-insensitive with
+        P4.Map.set_case_sensitivity(); reversed and joined maps keep it.
+
+    #3151392 (Job #143078) *
+        A logger no longer leaks a reference on every call, and an exception
+        it raises is reported instead of surfacing at a later call.
+
+    #3151400 (Job #143080) *
+        P4.Map.join() no longer leaks a reference, and raises an exception
+        instead of printing to stdout when P4.Map cannot be found.
+
+    #3151414 (Job #143079) *
+        When two callbacks raise during one command, the first exception is
+        kept as the context of the second instead of being lost.
+
+    #3151428 (Job #143077) *
+        A value that cannot be converted to a string now raises an exception
+        instead of crashing, and temporary strings are no longer leaked.
+
+    #3157682 (Job #143570) *
+        An exception or a non-zero update() in a P4.Progress now cancels
+        the command. Fixed crashes with a dict input for a prompt that has
+        no spec and with a P4.MergeData used after its resolve, and fixed
+        leaks of messages, info strings and consumed input.
 
 --------------------------------------------------------------------------
 

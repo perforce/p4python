@@ -31,16 +31,25 @@
 #ifndef PYTHON_KEEP_ALIVE_H
 #define PYTHON_KEEP_ALIVE_H
 
+#include <atomic>
+
 class PythonKeepAlive : public KeepAlive {
 public:
-    PythonKeepAlive(PyObject* callable);
+    PythonKeepAlive();
     ~PythonKeepAlive();
 
+    void SetCallable(PyObject* callable);
+    bool IsSet() { return isSet.load(); }
     virtual int IsAlive() override;
-    virtual int PollMs() override { return 0; }
+    bool TakeException(PyObject** type, PyObject** value, PyObject** tb);
+    void ClearException();
 
 private:
     PyObject* py_callable;
+    std::atomic<bool> isSet;
+    PyObject* excType;
+    PyObject* excValue;
+    PyObject* excTb;
 };
 
 #endif // PYTHON_KEEP_ALIVE_H

@@ -1,0 +1,30 @@
+# Coverage configuration for P4Python.
+#
+# Scope: the pure-Python layer (P4.py). The C extension (P4API.so / .pyd) is
+# not measurable by coverage.py and is deliberately not counted.
+#
+# fail_under makes `coverage report` exit non-zero when aggregate line coverage
+# drops below the threshold. Every EC build step runs the suite via
+# `coverage run` followed by `coverage report`, so a shortfall fails the build
+# and no wheel artifact is produced.
+#
+# Reading this section needs TOML support in coverage.py. Every supported
+# Python (3.11+) has tomllib in the standard library, which coverage uses
+# directly. Build steps still install coverage[toml]; on 3.11+ the extra adds
+# nothing but is harmless.
+#
+# TOML syntax matters here: show_missing must be lowercase `true` (not Python
+# `True`) and source must be a list (not a bare string). Either mistake makes
+# coverage skip this config and exit 0, which silently disables the gate.
+#
+# Measured coverage is 87%. The threshold is 80% to leave room for the small
+# (1-2 statement) variation in P4.py between Linux, macOS and Windows. Raise it
+# as coverage improves; never set it within a couple of points of the measured
+# value.
+
+[tool.coverage.run]
+source = ["P4"]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true

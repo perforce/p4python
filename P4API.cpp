@@ -27,7 +27,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  * 
- * $Id: //depot/main/p4-python/P4API.cpp#67 $
+ * $Id: //depot/main/p4-python/P4API.cpp#73 $
  *
  * Build instructions:
  *  Use Distutils - see accompanying setup.py
@@ -41,6 +41,7 @@
 #include <structmember.h>
 #include "undefdups.h"
 #include "python2to3.h"
+#include <climits>
 #include <serverhelperapi.h>
 #include <spec.h>
 #include <ident.h>
@@ -57,7 +58,6 @@
 #include "PythonMessage.h"
 #include "PythonTypes.h"
 #include "debug.h"
-#include "PythonKeepAlive.h"
 
 // #include <alloca.h> 
 
@@ -118,12 +118,28 @@ P4Adapter_init(P4Adapter *self, PyObject *args, PyObject *kwds)
     	PyObject *key, *value;
 	
     	while (PyDict_Next(kwds, &pos, &key, &value)) {
-     	    const char * name = GetPythonString(key);
-	    
+     	    const char * name = ( IsString(key) || PyBytes_Check(key) ) ? GetPythonString(key) : NULL;
+	    if (name == NULL) {
+		if( !PyErr_Occurred() )
+		    PyErr_SetString(PyExc_TypeError, "Keyword name must be a string");
+		return -1;
+	    }
+
 	    if (PyInt_Check(value)) {
 	    	PythonClientAPI::intsetter isetter = self->clientAPI->GetIntSetter(name);
 	    	if (isetter) {
-	    	    int result = (self->clientAPI->*isetter)(PyInt_AS_LONG(value));
+		    long lvalue = PyLong_AsLong(value);
+		    if( lvalue == -1 && PyErr_Occurred() )
+			return -1;
+#if LONG_MAX > INT_MAX
+		    if( lvalue < INT_MIN || lvalue > INT_MAX ) {
+			ostringstream os;
+			os << "Value out of range for keyword : " << name;
+			PyErr_SetString(PyExc_OverflowError, os.str().c_str());
+			return -1;
+		    }
+#endif
+	    	    int result = (self->clientAPI->*isetter)((int) lvalue);
 		    if (result) 
 			return result;
 	    	}
@@ -139,7 +155,10 @@ P4Adapter_init(P4Adapter *self, PyObject *args, PyObject *kwds)
 	    if (IsString(value)) {
 	    	PythonClientAPI::strsetter ssetter = self->clientAPI->GetStrSetter(name);
 	    	if (ssetter) {
-	    	    int result = (self->clientAPI->*ssetter)(GetPythonString(value));
+		    const char * text = GetPythonString(value);
+		    if( text == NULL )
+			return -1;
+	    	    int result = (self->clientAPI->*ssetter)(text);
 		    if (result)
 			return result;
 	    	}
@@ -190,7 +209,10 @@ static PyObject * P4Adapter_env(P4Adapter * self, PyObject * var)
 {
     if ( !var ) Py_RETURN_NONE;
 
-    const char *val = self->clientAPI->GetEnv( GetPythonString( var ) );
+    const char *name = GetPythonString( var );
+    if( !name ) return NULL;
+
+    const char *val = self->clientAPI->GetEnv( name );
     if( !val ) Py_RETURN_NONE;
 
     return CreatePythonString( val );
@@ -221,6 +243,13 @@ static PyObject * P4Adapter_set_var(P4Adapter * self, PyObject *args)
 }
 
 
+static void ReleaseConverted(vector<PyObject *> &objects)
+{
+    for( size_t i = 0; i < objects.size(); ++i )
+	Py_DECREF(objects[i]);
+    objects.clear();
+}
+
 static PyObject * P4Adapter_run(P4Adapter * self, PyObject * args)
 {
     PyObject * cmd = PyTuple_GetItem(args, 0);
@@ -231,27 +260,53 @@ static PyObject * P4Adapter_run(P4Adapter * self, PyObject * args)
     // assume the args are flattened already
     
     vector<const char *> argv;
+    vector<PyObject *> converted;
+
+    const char * cmdText = ( IsString(cmd) || PyBytes_Check(cmd) ) ? GetPythonString(cmd) : NULL;
+    if( cmdText == NULL ) {
+	if( !PyErr_Occurred() )
+	    PyErr_SetString(PyExc_TypeError, "Command must be a string");
+	return NULL;
+    }
+
     for (Py_ssize_t i = 1; i < PyTuple_Size(args); ++i) {
 	PyObject * item = PyTuple_GET_ITEM(args, i);
 #if PY_MAJOR_VERSION >= 3
-	// check encoding here?
-	if( ! PyUnicode_Check(item) && ! PyBytes_Check(item) ) { // preserve plain Unicode and Byte strings
+	if( ! PyUnicode_Check(item) && ! PyBytes_Check(item) ) {
 	    item = PyObject_Str(item);
+	    if( item == NULL ) {
+		ReleaseConverted(converted);
+		return NULL;
+	    }
+	    converted.push_back(item);
 	}
 #else
 	if( ! PyBytes_Check(item) ) {
 	    item = PyObject_Str(item);
+	    if( item == NULL ) {
+		ReleaseConverted(converted);
+		return NULL;
+	    }
+	    converted.push_back(item);
 	}
 #endif
-    	argv.push_back(GetPythonString(item));
+	const char * text = GetPythonString(item);
+	if( text == NULL ) {
+	    ReleaseConverted(converted);
+	    return NULL;
+	}
+	argv.push_back(text);
     }
     
     // this is a bit of a hack: it assumes the storage layout of the vector is continuous
     // the other hack is that the API expects (char * const *), but this cannot be stored
     // a std::vector<>, because it cannot exchange pointers
     
-    return self->clientAPI->Run(GetPythonString(cmd), (int)argv.size(), 
+    PyObject * runResult = self->clientAPI->Run(cmdText, (int)argv.size(),
         (argv.size() > 0) ? (char * const *) &argv[0] : NULL );
+
+    ReleaseConverted(converted);
+    return runResult;
 }
 
 static PyObject * P4API_identify(PyObject * self)
@@ -425,9 +480,9 @@ static PyObject * P4API_dvcs_clone(P4Adapter * self, PyObject * args, PyObject *
     if( progress != NULL ) {
 	PyObject * result = ui.SetProgress(progress);
 	if (result == NULL) {
-	    cout << "Setting progress failed" << endl;
 	    return NULL;
 	}
+	Py_DECREF(result);
     }
 
     ServerHelperApi remoteServer(&e);
@@ -612,14 +667,12 @@ static PyObject* P4Adapter_setBreak(P4Adapter* self, PyObject* args) {
     }
 
     // Check if the parsed object is callable
-    if (!PyCallable_Check(py_callable)) {
+    if (py_callable != Py_None && !PyCallable_Check(py_callable)) {
         PyErr_SetString(PyExc_TypeError, "parameter must be callable");
         return NULL;
     }
 
-    // Create an object pointer of PythonKeepAlive and pass py_callable
-    PythonKeepAlive* cb = new PythonKeepAlive(py_callable);
-    self->clientAPI->SetBreak(cb);
+    self->clientAPI->SetBreak(py_callable);
 
     Py_RETURN_NONE;
 }
@@ -690,6 +743,7 @@ static PyMemberDef P4Adapter_members[] = {
 static PyObject * P4Adapter_getattro(P4Adapter *self, PyObject * nameObject) 
 {
     const char * name = GetPythonString(nameObject);
+    if( !name ) return NULL;
     
     PythonClientAPI::intgetter igetter = self->clientAPI->GetIntGetter(name);
     if (igetter) {
@@ -711,7 +765,19 @@ static PyObject * P4Adapter_getattro(P4Adapter *self, PyObject * nameObject)
 
 static int P4Adapter_setattro(P4Adapter *self, PyObject * nameObject, PyObject * value)
 {
-    const char * name = GetPythonString(nameObject);
+    const char * name = ( IsString(nameObject) || PyBytes_Check(nameObject) ) ? GetPythonString(nameObject) : NULL;
+    if( name == NULL ) {
+	if( !PyErr_Occurred() )
+	    PyErr_SetString(PyExc_TypeError, "Attribute name must be a string");
+	return -1;
+    }
+
+    if( value == NULL ) {
+	ostringstream os;
+	os << "Cannot delete attribute : " << name;
+	PyErr_SetString(PyExc_AttributeError, os.str().c_str());
+	return -1;
+    }
 
     // Special case first: 
     // If there is a specific ObjectSetter for this name available use this one
@@ -724,7 +790,18 @@ static int P4Adapter_setattro(P4Adapter *self, PyObject * nameObject, PyObject *
     if (PyInt_Check(value)) {
     	PythonClientAPI::intsetter isetter = self->clientAPI->GetIntSetter(name);
     	if (isetter) {
-    	    return (self->clientAPI->*isetter)(PyInt_AS_LONG(value));
+	    long lvalue = PyLong_AsLong(value);
+	    if( lvalue == -1 && PyErr_Occurred() )
+		return -1;
+#if LONG_MAX > INT_MAX
+	    if( lvalue < INT_MIN || lvalue > INT_MAX ) {
+		ostringstream os;
+		os << "Value out of range for attribute : " << name;
+		PyErr_SetString(PyExc_OverflowError, os.str().c_str());
+		return -1;
+	    }
+#endif
+    	    return (self->clientAPI->*isetter)((int) lvalue);
     	}
     	else {
     	    ostringstream os;
@@ -752,7 +829,10 @@ static int P4Adapter_setattro(P4Adapter *self, PyObject * nameObject, PyObject *
     if (IsString(value)) {
     	PythonClientAPI::strsetter ssetter = self->clientAPI->GetStrSetter(name);
     	if (ssetter) {
-    	    return (self->clientAPI->*ssetter)(GetPythonString(value));
+	    const char * text = GetPythonString(value);
+	    if( text == NULL )
+		return -1;
+    	    return (self->clientAPI->*ssetter)(text);
     	}
     	else {
     	    ostringstream os;
@@ -765,7 +845,15 @@ static int P4Adapter_setattro(P4Adapter *self, PyObject * nameObject, PyObject *
     
     // can only set int and string or certain object values -> bail out with exception
     ostringstream os;
-    os << "Cannot set attribute : " << name << " with value " << GetPythonString(PyObject_Str(value));
+    os << "Cannot set attribute : " << name;
+    if( strcmp( name, "access_token" ) && strcmp( name, "password" ) )
+    {
+	PyObject * text = PyObject_Str(value);
+	const char * chars = text ? GetPythonString(text) : NULL;
+	if( chars )
+	    os << " with value " << chars;
+	Py_XDECREF(text);
+    }
     
     PyErr_SetString(PyExc_AttributeError, os.str().c_str()); 
     return -1;	
@@ -850,6 +938,7 @@ static PyMethodDef P4MergeData_methods[] = {
 static PyObject * P4MergeData_getattro(P4MergeData * self, PyObject * nameObject)
 {
     const char * name = GetPythonString(nameObject);
+    if( !name ) return NULL;
     
     if( !strcmp( name, "your_name" ) ) {
         return self->mergeData->GetYourName();
@@ -948,6 +1037,7 @@ static PyObject * P4ActionMergeData_repr(P4ActionMergeData *self)
 static PyObject * P4ActionMergeData_getattro(P4ActionMergeData * self, PyObject * nameObject)
 {
     const char * name = GetPythonString(nameObject);
+    if( !name ) return NULL;
 
     if( !strcmp( name, "merge_action" ) ) {
         return self->mergeData->GetMergeAction();
@@ -1077,6 +1167,8 @@ static PyObject *
 #endif
     int ok = PyArg_ParseTuple(args, format, &lhs, &rhs );
     if (ok) {
+	if( !GetPythonString( lhs ) || ( rhs && !GetPythonString( rhs ) ) )
+	    return NULL;
 	if( !rhs )
 	    self->map->Insert( lhs );
 	else
@@ -1145,7 +1237,7 @@ static PyObject *
 static PyObject *
         P4Map_reverse(P4Map *self)
 {
-    P4Map *	rmap = (P4Map *) P4MapType.tp_alloc(&P4MapType, 0);
+    P4Map *	rmap = (P4Map *) Py_TYPE(self)->tp_alloc(Py_TYPE(self), 0);
 
     if (!rmap)
        return (PyObject *) rmap;
@@ -1154,6 +1246,19 @@ static PyObject *
     rmap->map->Reverse();
     
     return (PyObject *) rmap;
+}
+
+static PyObject *
+        P4Map_setCaseSensitivity(P4Map *self, PyObject * args)
+{
+    PyObject *sensitive;
+
+    int ok = PyArg_ParseTuple(args, "O!", &PyBool_Type, &sensitive);
+    if (ok) {
+        self->map->SetCaseSensitivity( sensitive == Py_True );
+        Py_RETURN_NONE;
+    }
+    return NULL;
 }
 
 static PyObject *
@@ -1194,14 +1299,29 @@ static PyObject *
     	return NULL;
     
     PyObject * p4Module = PyImport_ImportModule("P4");
+    if (p4Module == NULL)
+	return NULL;
+
     PyObject * p4Dict = PyModule_GetDict(p4Module);
-    PyObject * mapClass = PyDict_GetItemString(p4Dict, "Map");
+    PyObject * mapClass = p4Dict ? PyDict_GetItemString(p4Dict, "Map") : NULL;
     if (mapClass == NULL) {
-        cout << "Could not find class P4.Map" << endl;
+	Py_DECREF(p4Module);
+	PyErr_SetString(PyExc_AttributeError, "Could not find class P4.Map");
 	return NULL;
     }
 
-    result = (P4Map *) PyObject_CallObject(mapClass, NULL);
+    PyObject * mapObject = PyObject_CallObject(mapClass, NULL);
+    Py_DECREF(p4Module);
+    if (mapObject == NULL)
+	return NULL;
+
+    if (!PyObject_TypeCheck(mapObject, &P4MapType)) {
+	Py_DECREF(mapObject);
+	PyErr_SetString(PyExc_TypeError, "P4.Map() did not return a P4.Map object");
+	return NULL;
+    }
+
+    result = (P4Map *) mapObject;
     delete result->map;
     result->map = p4py::P4MapMaker::Join(left->map, right->map);
     return (PyObject *) result;
@@ -1228,6 +1348,8 @@ static PyMethodDef P4Map_methods[] = {
                    "Returns the map contents as a list"},
     {"join", (PyCFunction) P4Map_join, METH_VARARGS | METH_CLASS,
                    "Joins two maps together and returns a third"},
+    {"set_case_sensitivity", (PyCFunction) P4Map_setCaseSensitivity, METH_VARARGS,
+                   "Sets whether the map is case sensitive (True) or case insensitive (False)"},
     {NULL}  /* Sentinel */
 };
 
@@ -1321,6 +1443,7 @@ static PyObject *
 P4Message_getattro(P4Message * self, PyObject * nameObject)
 {
     const char * name = GetPythonString(nameObject);
+    if( !name ) return NULL;
 
     if( strcmp(name, "severity") == 0) {
 	return self->msg->getSeverity();

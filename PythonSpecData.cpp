@@ -53,17 +53,28 @@ using namespace std;
 StrPtr *
 PythonSpecData::GetLine( SpecElem *sd, int x, const char **cmt )
 {
+    if( conversionFailed ) return 0;
+
     PyObject * val = PyDict_GetItemString( dict, sd->tag.Text() );
     if( val == NULL ) return 0;
 
     if( !sd->IsList() )
     {
-	if ( ! PyObject_IsInstance( val, (PyObject *) &StringType ) ) {
-	    PyErr_WarnEx(PyExc_TypeError, "PythonSpecData::GetLine: value is not of type String",1);
+	if ( ! PyObject_IsInstance( val, (PyObject *) &StringType ) && ! PyBytes_Check( val ) ) {
+	    PyErr_Format( PyExc_TypeError, "Spec field '%s' must be str or bytes, not %.200s",
+			  sd->tag.Text(), Py_TYPE( val )->tp_name );
+	    conversionFailed = 1;
 	    return 0;
 	}
 
-	last = GetPythonString( val );
+	{
+	    const char * text = GetPythonString( val );
+	    if( text == NULL ) {
+		conversionFailed = 1;
+		return 0;
+	    }
+	    last = text;
+	}
 
 	return &last;
     }
@@ -85,27 +96,45 @@ PythonSpecData::GetLine( SpecElem *sd, int x, const char **cmt )
           return 0;
         }
 
-        if ( ! PyObject_IsInstance( val, (PyObject *) &StringType ) ) {
-            PyErr_WarnEx(PyExc_TypeError, "PythonSpecData::GetLine: value is not of type String",1);
+        if ( ! PyObject_IsInstance( val, (PyObject *) &StringType ) && ! PyBytes_Check( val ) ) {
+            PyErr_Format( PyExc_TypeError, "Spec field '%s' must contain only str or bytes, not %.200s",
+                          sd->tag.Text(), Py_TYPE( val )->tp_name );
+            conversionFailed = 1;
             return 0;
         }
 
-        last = GetPythonString( val );
+        {
+            const char * text = GetPythonString( val );
+            if( text == NULL ) {
+                conversionFailed = 1;
+                return 0;
+            }
+            last = text;
+        }
         return &last;
     }
-    else if ( PyObject_IsInstance( val, (PyObject *) &StringType )) {
+    else if ( PyObject_IsInstance( val, (PyObject *) &StringType ) || PyBytes_Check( val ) ) {
         // We got a String but expected a list. Let's treat this as a list of 1 element
 
         if ( x > 0 ) {
             return 0; // we've already delivered the item, this time we bail
         }
 
-        last = GetPythonString(val);
+        {
+            const char * text = GetPythonString(val);
+            if( text == NULL ) {
+                conversionFailed = 1;
+                return 0;
+            }
+            last = text;
+        }
 
         return &last;
     }
 
-    PyErr_WarnEx(PyExc_TypeError, "PythonSpecData::GetLine: value is not of type String or List",1);
+    PyErr_Format( PyExc_TypeError, "Spec field '%s' must be str, bytes or list, not %.200s",
+                  sd->tag.Text(), Py_TYPE( val )->tp_name );
+    conversionFailed = 1;
 
     return 0; // safety
 }
@@ -162,7 +191,11 @@ PythonSpecData::Comment( SpecElem *sd, int x, const char **wv, int nl, Error *e)
 	    Py_ssize_t size = PyList_Size( list );
 
 	    PyObject * content = PyList_GetItem(list, size - 1); // last element
-	    const char * contentStr = GetPythonString(content);
+	    const char * contentStr = content ? GetPythonString(content) : NULL;
+	    if( contentStr == NULL ) {
+		conversionFailed = 1;
+		return;
+	    }
 
 	    StrBuf newContent = contentStr;
 	    newContent << " ";

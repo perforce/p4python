@@ -51,6 +51,7 @@ class P4MapMaker
 	void		Insert( PyObject * l, PyObject * r );
 
 	void		Reverse();
+	void		SetCaseSensitivity( int sensitive );
 	void		Clear();
 	int		Count();
 	PyObject *	Translate( PyObject * p, int fwd = 1 );
@@ -64,6 +65,7 @@ class P4MapMaker
     private:
 	void		SplitMapping( const StrPtr &in, StrBuf &l, StrBuf &r );
 	MapApi *	map;
+	int		caseMode;
 };
 
 }

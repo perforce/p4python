@@ -474,6 +474,7 @@ def do_setup():
           keywords=KEYWORDS,
           classifiers=[x for x in classifiers.split("\n") if x],
           long_description="\n".join(doclines[2:]),
+          python_requires=">=3.11",
           py_modules=PY_MODULES,
           ext_modules=[p4_extension],
           cmdclass={

@@ -39,7 +39,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 class PythonSpecData : public SpecData
 {
 public:
-    PythonSpecData( PyObject * d ) { dict = d; }
+    PythonSpecData( PyObject * d ) { dict = d; conversionFailed = 0; }
+
+    int			ConversionFailed() const { return conversionFailed; }
 
     virtual StrPtr * GetLine( SpecElem *sd, int x, const char **cmt );
     virtual void     SetLine( SpecElem *sd, int x, const StrPtr *val, Error *e );
@@ -48,5 +50,6 @@ public:
 private:
     PyObject * 		dict;
     StrBuf		last;
+    int			conversionFailed;
 };
 

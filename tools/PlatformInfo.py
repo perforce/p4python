@@ -76,6 +76,7 @@ class PlatformInfo:
                 release = unameOut[2][0:1] + unameOut[2][2:3]
                 arch = self.architecture(unameOut[4])
                 self.libraries.append("rt")  # for clock_gettime
+                self.extra_link_args.append("-Wl,--exclude-libs,libssl.a:libcrypto.a:libp4script_sqlite.a")
             elif unameOut[0] == "Darwin":
                 unix = "DARWIN"
 
@@ -160,7 +161,8 @@ class PlatformInfo:
                               ('ID_API', self.ID_API),
                               ('ID_Y', self.ID_Y),
                               ('ID_M', self.ID_M),
-                              ('ID_D', self.ID_D)]
+                              ('ID_D', self.ID_D),
+                              ('P4APIVER_ID', str(int(api_version.release_year) << 8 | int(api_version.release_version)))]
 
     def inStr(self, str):
         return '"' + str + '"'

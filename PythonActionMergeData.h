@@ -24,7 +24,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * $Id: //depot/main/p4-python/PythonActionMergeData.h#2 $
+ * $Id: //depot/main/p4-python/PythonActionMergeData.h#3 $
  */
 
 #ifndef PYTHONACTIONMERGEDATA_H_
@@ -47,6 +47,8 @@ public:
     PyObject * GetMergeHint() const;
 
     StrBuf GetString() const;
+
+    void Invalidate() { merger = 0; }
 
 private:
     int                 debug;

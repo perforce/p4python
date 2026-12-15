@@ -24,7 +24,7 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-$Id: //depot/main/p4-python/P4Result.cpp#21 $
+$Id: //depot/main/p4-python/P4Result.cpp#22 $
 *******************************************************************************/
 
 #include <Python.h>
@@ -284,7 +284,12 @@ P4Result::Fmt( const char *label, PyObject * list, StrBuf &buf )
 	PyObject * obj = PyList_GET_ITEM(list, i);
 	reprfunc repr = obj->ob_type->tp_repr;
 	PyObject * str = (*repr)(obj);
-	buf << GetPythonString(str);
+	if( str ) {
+	    const char * text = GetPythonString(str);
+	    if( text )
+		buf << text;
+	    Py_DECREF(str);
+	}
     }
 }
 

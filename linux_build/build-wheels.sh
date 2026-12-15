@@ -8,9 +8,9 @@ export PATH=$PATH:/work/p4-bin/bin.linux26${ARCH}/
 mkdir -p /work/p4-api
 # Check the condition
 if [ "$ARCH" = x86_64 ]; then
-    tar xvfz /work/p4-bin/bin.linux26${ARCH}/p4api-glibc2.12-openssl3.tgz -C /work/p4-api
+    tar xvfz /work/p4-bin/bin.linux26${ARCH}/p4api-glibc2.12-openssl3.5.tgz -C /work/p4-api
 else
-    tar xvfz /work/p4-bin/bin.linux26${ARCH}/p4api-openssl3.tgz -C /work/p4-api
+    tar xvfz /work/p4-bin/bin.linux26${ARCH}/p4api-openssl3.5.tgz -C /work/p4-api
 fi
 
 P4API=`echo /work/p4-api/p4api-20*`
@@ -33,8 +33,8 @@ for VERSION in $1; do
  	## Upgrade pip
 	"${PYBIN}/python" -m pip install --upgrade pip
 
-	#Install wheel module
-	"${PYBIN}/python" -m pip install wheel
+	#Install wheel module and coverage (coverage gates the build; config in pyproject.toml)
+	"${PYBIN}/python" -m pip install wheel "coverage[toml]>=7,<8"
 
 	## Build the installer
 	"${PYBIN}/python" -m pip wheel . -w dist -v
@@ -42,8 +42,12 @@ for VERSION in $1; do
 	# Install the wheel
 	"${PYBIN}/python" -m pip install /work/p4-python/dist/$(ls /work/p4-python/dist/ | grep $VERSION | grep \.whl)
 
-	## Test the build
-	"${PYBIN}/python" p4test.py
+	## Test the build under coverage. The threshold lives in pyproject.toml; when
+	## coverage falls below it `coverage report` exits non-zero, which aborts
+	## this script (set -eEx) before any wheel artifact is produced.
+	"${PYBIN}/python" -m coverage run p4test.py
+	"${PYBIN}/python" -m coverage report
+	echo "Required test coverage reached."
 
 	## Repair wheel with new ABI tag manylinux_2_28_${ARCH}
 	#auditwheel repair dist/p4python-*-linux_${ARCH}.whl --plat manylinux_2_28_${ARCH} -w repair

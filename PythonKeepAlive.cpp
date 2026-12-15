@@ -42,29 +42,86 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "PythonThreadGuard.h"
 #include "PythonKeepAlive.h"
 
-PythonKeepAlive::PythonKeepAlive(PyObject* callable) : py_callable(callable) {
+PythonKeepAlive::PythonKeepAlive()
+    : py_callable(Py_None), isSet(false), excType(NULL), excValue(NULL), excTb(NULL) {
     // Increment the reference count for the callable
-    Py_XINCREF(py_callable);
+    Py_INCREF(py_callable);
 }
 
 PythonKeepAlive::~PythonKeepAlive() {
     // Decrement the reference count for the callable
-    Py_XDECREF(py_callable);
+    Py_DECREF(py_callable);
+    ClearException();
+}
+
+void PythonKeepAlive::SetCallable(PyObject* callable) {
+    PyObject* old = py_callable;
+    Py_INCREF(callable);
+    py_callable = callable;
+    isSet.store(callable != Py_None);
+    Py_DECREF(old);
 }
 
 int PythonKeepAlive::IsAlive() {
 
+    if (!isSet.load())
+        return( 1 );
+
     EnsurePythonLock guard;
 
-    if (py_callable && PyCallable_Check(py_callable)) {
-        PyObject* result = PyObject_CallObject(py_callable, NULL);
-        if (result != NULL && PyLong_Check(result) && PyLong_AsLong(result) == 0) {
-            Py_DECREF(result);
-            return( 0 ); // To terminate the connection
-        }
-        
+    PyObject* callable = py_callable;
+    if (callable == Py_None)
         return( 1 );
+
+    PyObject *errType, *errValue, *errTb;
+    PyErr_Fetch(&errType, &errValue, &errTb);
+
+    Py_INCREF(callable);
+    PyObject* result = PyObject_CallObject(callable, NULL);
+    Py_DECREF(callable);
+
+    int alive = 1;
+    if (result == NULL) {
+        if (excType)
+            PyErr_Clear();
+        else
+            PyErr_Fetch(&excType, &excValue, &excTb);
+        alive = 0;
+    }
+    else {
+        if (PyLong_Check(result)) {
+            int truth = PyObject_IsTrue(result);
+            if (truth < 0) {
+                if (excType)
+                    PyErr_Clear();
+                else
+                    PyErr_Fetch(&excType, &excValue, &excTb);
+                alive = 0;
+            }
+            else if (!truth) {
+                alive = 0;
+            }
+        }
+        Py_DECREF(result);
     }
 
-    return( 1 ); // Default to true if callable is not set or failed
+    PyErr_Restore(errType, errValue, errTb);
+    return( alive );
+}
+
+bool PythonKeepAlive::TakeException(PyObject** type, PyObject** value, PyObject** tb) {
+    if (!excType)
+        return false;
+
+    *type = excType;
+    *value = excValue;
+    *tb = excTb;
+    excType = excValue = excTb = NULL;
+    return true;
+}
+
+void PythonKeepAlive::ClearException() {
+    Py_CLEAR(excType);
+    Py_CLEAR(excValue);
+    Py_CLEAR(excTb);
 }

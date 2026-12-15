@@ -26,7 +26,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  * 
- * $Id: //depot/main/p4-python/PythonClientAPI.h#46 $
+ * $Id: //depot/main/p4-python/PythonClientAPI.h#51 $
  *
  * Build instructions:
  *  Use Distutils - see accompanying setup.py
@@ -38,7 +38,6 @@
 #ifndef PYTHON_CLIENT_API_H
 #define PYTHON_CLIENT_API_H
 
-#include "PythonKeepAlive.h"
 
 class Enviro;
 class PythonClientAPI
@@ -134,6 +133,12 @@ public:
     int SetUser( const char *u )	{ client.SetUser( u ); return 0; }
     int SetVersion( const char *v )	{ version = v; return 0; }
     int SetEnviroFile( const char *v );
+#ifdef HAVE_P4API_2026_2
+    int SetRPCRetries( int n );
+    int SetAccessToken( const char *t );
+    int GetRPCRetries()			{ return rpcRetries; }
+    const char * GetAccessToken()	{ return accessToken.Text(); }
+#endif
 
     const char * GetCharset()		{ return client.GetCharset().Text(); }
     const char * GetClient()		{ return client.GetClient().Text();}
@@ -146,6 +151,7 @@ public:
     const char * GetIgnoreFile()	{ return client.GetIgnoreFile().Text(); }
     const char * GetLanguage()		{ return client.GetLanguage().Text(); }
     const char * GetPassword()		{ return client.GetPassword().Text(); }
+    const char * GetPassword2()		{ return client.GetPassword2().Text(); }
     const char * GetPort()		{ return client.GetPort().Text(); }
     const char * GetProg()		{ return prog.Text(); }
     const char * GetTicketFile()	{ return ticketFile.Text(); }
@@ -242,7 +248,7 @@ public:
     void Except( const char *func, const char *msg, const char *cmd );
 
     // SetBreak
-    void SetBreak( PythonKeepAlive* cb );
+    void SetBreak( PyObject * callable );
 
 public:
     // setter/getter methods and attributes
@@ -261,6 +267,8 @@ public:
 private:
     void RunCmd(const char *cmd, ClientUser *ui, int argc, char * const *argv);
     PyObject * ConnectOrReconnect();
+    int InitConnection( Error * e );
+    void UpdateBreak( bool force = false );
 
     static intattribute_t * GetInt(const char * forAttr);
     static strattribute_t * GetStr(const char * forAttr);
@@ -328,7 +336,10 @@ private:
     StrBuf		prog;
     StrBuf		version;
     StrBuf		ticketFile;
+    StrBuf		accessToken;
+    int			rpcRetries;
     int			depth;
+    bool		breakInstalled;
     int 		apiLevel;
     int			exceptionLevel;
     int			server2;

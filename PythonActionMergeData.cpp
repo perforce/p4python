@@ -24,7 +24,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * $Id: //depot/main/p4-python/PythonActionMergeData.cpp#3 $
+ * $Id: //depot/main/p4-python/PythonActionMergeData.cpp#4 $
  */
 
 #include <Python.h>
@@ -42,6 +42,13 @@
 #include <iostream>
 
 #include "PythonActionMergeData.h"
+#include "PythonTypes.h"
+
+static PyObject * ResolveFinished()
+{
+    PyErr_SetString( P4Error, "P4ActionMergeData is only valid during its resolve" );
+    return NULL;
+}
 
 PythonActionMergeData::PythonActionMergeData(
 	ClientUser *ui, ClientResolveA *m, StrPtr &hint, PyObject * info)
@@ -71,6 +78,7 @@ PyObject * PythonActionMergeData::GetMergeInfo() const
 
 PyObject * PythonActionMergeData::GetMergeAction() const
 {
+    if( ! merger ) return ResolveFinished();
     StrBuf buffer;
 
     merger->GetMergeAction().Fmt( &buffer, EF_PLAIN );
@@ -80,6 +88,7 @@ PyObject * PythonActionMergeData::GetMergeAction() const
 
 PyObject * PythonActionMergeData::GetYoursAction() const
 {
+    if( ! merger ) return ResolveFinished();
     StrBuf buffer;
 
     merger->GetYoursAction().Fmt( &buffer, EF_PLAIN );
@@ -89,6 +98,7 @@ PyObject * PythonActionMergeData::GetYoursAction() const
 
 PyObject * PythonActionMergeData::GetTheirAction() const
 {
+    if( ! merger ) return ResolveFinished();
     StrBuf buffer;
 
     merger->GetTheirAction().Fmt( &buffer, EF_PLAIN );
@@ -98,6 +108,7 @@ PyObject * PythonActionMergeData::GetTheirAction() const
 
 PyObject * PythonActionMergeData::GetType() const
 {
+    if( ! merger ) return ResolveFinished();
     StrBuf buffer;
 
     merger->GetType().Fmt( &buffer, EF_PLAIN );
@@ -114,6 +125,11 @@ StrBuf PythonActionMergeData::GetString() const
 {
     StrBuf result = "P4ActionMergeData\n";
     StrBuf buffer;
+
+    if( ! merger ) {
+	result << "\thint: " << hint << "\n";
+	return result;
+    }
 
     merger->GetMergeAction().Fmt(&buffer, EF_INDENT);
     result << "\tmergeAction: " << buffer << "\n";

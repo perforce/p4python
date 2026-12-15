@@ -25,7 +25,7 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-$Id: //depot/main/p4-python/PythonClientAPI.cpp#85 $
+$Id: //depot/main/p4-python/PythonClientAPI.cpp#92 $
 *******************************************************************************/
  
 #include <Python.h>
@@ -70,7 +70,9 @@ PythonClientAPI::PythonClientAPI()
       specMgr(&debug)
 {
     server2 = 0;
+    rpcRetries = 0;
     depth = 0;
+    breakInstalled = false;
     exceptionLevel = 2;
     maxResults = 0;
     maxScanRows = 0;
@@ -82,6 +84,8 @@ PythonClientAPI::PythonClientAPI()
     enviro = new Enviro;
 
     InitFlags();
+
+    ui.SetClientApi( &client );
 
     // Enable form parsing
     client.SetProtocol( "specstring", "" );
@@ -125,6 +129,7 @@ PythonClientAPI::~PythonClientAPI()
 
     if( IsConnected() ) {
 	Error e;
+	client.SetBreak( NULL );
 	client.Final( &e );
 	// Ignore errors
     }
@@ -167,6 +172,9 @@ PythonClientAPI::intattribute_t PythonClientAPI::intattributes[] = {
 	{ "streams",		&PythonClientAPI::SetStreams,		&PythonClientAPI::GetStreams },
 	{ "graph",		&PythonClientAPI::SetGraph,		&PythonClientAPI::GetGraph },
 	{ "case_folding",	&PythonClientAPI::SetCaseFolding,	&PythonClientAPI::GetCaseFolding},
+#ifdef HAVE_P4API_2026_2
+	{ "rpc_retries",	&PythonClientAPI::SetRPCRetries,	&PythonClientAPI::GetRPCRetries },
+#endif
 	{ NULL, NULL, NULL }, // guard
 };
 
@@ -183,6 +191,10 @@ PythonClientAPI::strattribute_t PythonClientAPI::strattributes[] = {
 	{ "prog",		&PythonClientAPI::SetProg,		&PythonClientAPI::GetProg },
 	{ "ticket_file",	&PythonClientAPI::SetTicketFile,	&PythonClientAPI::GetTicketFile },
 	{ "password",		&PythonClientAPI::SetPassword,		&PythonClientAPI::GetPassword },
+	{ "_password2",		NULL,					&PythonClientAPI::GetPassword2 },
+#ifdef HAVE_P4API_2026_2
+	{ "access_token",	&PythonClientAPI::SetAccessToken,	&PythonClientAPI::GetAccessToken },
+#endif
 	{ "user",		&PythonClientAPI::SetUser,		&PythonClientAPI::GetUser },
 	{ "version",		&PythonClientAPI::SetVersion,		&PythonClientAPI::GetVersion },	
 	{ "PATCHLEVEL",		NULL,					&PythonClientAPI::GetPatchlevel },
@@ -542,7 +554,26 @@ int PythonClientAPI::SetApiLevel( int level )
     return 0;
 }
 
-int PythonClientAPI::SetPort( const char *p ) 
+#ifdef HAVE_P4API_2026_2
+int PythonClientAPI::SetRPCRetries( int n )
+{
+    if( n < 0 ) {
+	PyErr_SetString(P4Error, "rpc_retries can't be negative.");
+	return -1;
+    }
+    rpcRetries = n;
+    return 0;
+}
+
+int PythonClientAPI::SetAccessToken( const char *t )
+{
+    accessToken = t;
+    client.SetAccessToken( &accessToken );
+    return 0;
+}
+#endif
+
+int PythonClientAPI::SetPort( const char *p )
 {
     if ( IsConnected() ) {
 	PyErr_SetString(P4Error, "Can't change port once you've connected."); 
@@ -620,6 +651,10 @@ PyObject * PythonClientAPI::Convert(const char * charset, PyObject * content)
 	}
 
 	PyObject * bytes = PyUnicode_AsUTF8String(content);
+	if( !bytes ) {
+	    delete cvt;
+	    return NULL;
+	}
 	const char * contentAsUTF8 = PyBytes_AS_STRING(bytes);
 
 	int retlen = 0;
@@ -689,6 +724,12 @@ PyObject * PythonClientAPI::Connect()
 {
     debug.debug( P4PYDBG_COMMANDS, "[P4] Connecting to Perforce" );
 
+    if ( depth )
+    {
+	PyErr_SetString( P4Error, "Can't connect while a command is running." );
+	return NULL;
+    }
+
     if ( IsConnected() )
     {
 	(void) PyErr_WarnEx( PyExc_UserWarning, 
@@ -701,36 +742,57 @@ PyObject * PythonClientAPI::Connect()
 
 PyObject * PythonClientAPI::ConnectOrReconnect()
 {
+    Error e;
+
+    if ( InitConnection( &e ) )
+	Py_RETURN_NONE;
+
+    if ( exceptionLevel ) {
+	Except( "P4.connect()", &e );
+	return NULL;
+    }
+
+    Py_RETURN_FALSE;
+}
+
+int PythonClientAPI::InitConnection( Error * e )
+{
     if( IsTrackMode() )
 	client.SetProtocol( "track", "" );
-
-    Error e;
 
     ResetFlags();
 
     {
         ReleasePythonLock guard;    // Release GIL during connect
-        client.Init( &e );
-    }
-    
-    if ( e.Test() && exceptionLevel ) {
-	Except( "P4.connect()", &e );
-	return NULL;
+        client.Init( e );
     }
 
-    if ( e.Test() )
-	Py_RETURN_FALSE;
-
-    // If an iterator is defined, reset the break functionality
-    // for the KeepAlive function
-
-    if( ui.GetHandler() != Py_None )
-    {
-	client.SetBreak( &ui );
-    }
+    if ( e->Test() )
+	return 0;
 
     SetConnected();
-    Py_RETURN_NONE;
+    UpdateBreak( true );
+    return 1;
+}
+
+void PythonClientAPI::UpdateBreak( bool force )
+{
+    if( ! IsConnected() )
+	return;
+
+    PyObject * handler = ui.GetHandler();
+    Py_DECREF( handler );
+    PyObject * progress = ui.GetProgress();
+    Py_DECREF( progress );
+
+    bool wanted = handler != Py_None || ui.HasKeepAlive() || progress != Py_None;
+    if( depth && ! wanted )
+	return;
+    if( ! force && wanted == breakInstalled )
+	return;
+
+    client.SetBreak( wanted ? &ui : NULL );
+    breakInstalled = wanted;
 }
 
 PyObject * PythonClientAPI::Connected()
@@ -738,8 +800,8 @@ PyObject * PythonClientAPI::Connected()
     if ( IsConnected() && !client.Dropped()) {
 	Py_RETURN_TRUE;
     }
-    else if ( IsConnected() ) 
-	Disconnect();
+    else if ( IsConnected() && ! depth )
+	Py_XDECREF( Disconnect() );
 
     Py_RETURN_FALSE;
 }
@@ -747,6 +809,12 @@ PyObject * PythonClientAPI::Connected()
 PyObject * PythonClientAPI::Disconnect()
 {
     debug.debug ( P4PYDBG_COMMANDS, "[P4] Disconnect" );
+
+    if ( depth )
+    {
+	PyErr_SetString( P4Error, "Can't disconnect while a command is running." );
+	return NULL;
+    }
 
     if ( ! IsConnected() )
     {
@@ -809,21 +877,51 @@ PyObject * PythonClientAPI::Run( const char *cmd, int argc, char * const *argv )
     if ( ! IsConnected()  )
 	Py_RETURN_FALSE;
 
+    int fatals = client.GetFatals();
     depth++;
+#ifdef HAVE_P4API_2026_2
+    client.SetRPCRetries( rpcRetries );
+#endif
+    ui.StartRun( rpcRetries > 0 );
     RunCmd( cmd, &ui, argc, argv );
+    ui.EndRun();
     depth--;
+
+    UpdateBreak();
+
+    if( client.Dropped() && ui.IsCancelled() ) {
+	if( ui.IsBreakCancelled() ) {
+	    Error cancelled;
+	    cancelled.Set( E_FAILED, "Command cancelled." );
+	    ui.GetResults().AddError( &cancelled );
+	}
+
+	Error closeErr;
+	{
+	    ReleasePythonLock guard;
+	    client.Final( &closeErr );
+	}
+
+	Error reconnectErr;
+	if( ! InitConnection( &reconnectErr ) )
+	    ui.GetResults().AddError( &reconnectErr );
+    }
+    else if( client.GetFatals() != fatals && IsConnected() ) {
+	Error closeErr;
+	{
+	    ReleasePythonLock guard;
+	    client.Final( &closeErr );
+	}
+	ResetFlags();
+	specMgr.Reset();
+    }
+
+    ui.TakeKeepAliveException();
 
     PyObject *handler = ui.GetHandler();
     Py_DECREF(handler);
-    if( handler != Py_None ) {
-	if( client.Dropped() && ! ui.IsAlive() ) {
-	    Disconnect();
-	    ConnectOrReconnect();
-	}
-
-	if( PyErr_Occurred() )
-	    return NULL;
-    }
+    if( handler != Py_None && PyErr_Occurred() )
+	return NULL;
 
     // Check for pending exception from callbacks
     PyObject *excType, *excValue, *excTb;
@@ -837,7 +935,7 @@ PyObject * PythonClientAPI::Run( const char *cmd, int argc, char * const *argv )
     if ( results.ErrorCount() && exceptionLevel ) {
 	Except( "P4#run", "Errors during command execution", cmdString.Text() );
 
-	if( results.FatalError() )
+	if( results.FatalError() && IsConnected() )
 	    Disconnect();
 
 	return NULL;
@@ -905,10 +1003,7 @@ int PythonClientAPI::SetHandler( PyObject * iterator )
 	return -1;
     }
 
-    if( iterator == Py_None)
-	client.SetBreak(NULL);
-    else
-	client.SetBreak(&ui);
+    UpdateBreak();
 
     return 0;
 }
@@ -926,6 +1021,8 @@ int PythonClientAPI::SetProgress( PyObject * progress )
     {
 	return -1;
     }
+
+    UpdateBreak();
 
     return 0;
 }
@@ -1024,6 +1121,9 @@ PyObject * PythonClientAPI::FormatSpec( const char *type, PyObject * dict )
 	return CreatePythonString( buf.Text() );
     }
     
+    if( PyErr_Occurred() )
+	return NULL;
+
     if( exceptionLevel )
     {
 	StrBuf m;
@@ -1303,11 +1403,9 @@ void PythonClientAPI::RunCmd(const char *cmd, ClientUser *ui, int argc, char * c
 
 }
 
-void PythonClientAPI::SetBreak(PythonKeepAlive* cb)
+void PythonClientAPI::SetBreak( PyObject * callable )
 {
-    if( IsConnected() ) {
-        debug.debug(P4PYDBG_COMMANDS, "[P4] Establish the callback" );
-        client.SetBreak(cb);
-    }
-
+    debug.debug( P4PYDBG_COMMANDS, "[P4] Establish the callback" );
+    ui.SetKeepAlive( callable );
+    UpdateBreak();
 }
